@@ -1,12 +1,11 @@
 #pragma once
 
 #include <cuda_runtime.h>
-#include <iostream>
+#include <stdexcept>
 
 inline void handleCUDAErrors() {
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {
-    std::cerr << "Kernel launch error: " << cudaGetErrorString(err)
-              << std::endl;
+    throw std::runtime_error(cudaGetErrorString(err));
   }
 }

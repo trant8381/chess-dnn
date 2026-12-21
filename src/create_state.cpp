@@ -1,87 +1,77 @@
 #include "create_state.h"
 #include "constants.h"
 #include <ATen/core/TensorBody.h>
-#include <ATen/ops/arange.h>
-#include <ATen/ops/bitwise_right_shift.h>
-#include <ATen/ops/cat.h>
-#include <c10/core/Device.h>
-#include <c10/core/DeviceType.h>
-#include <c10/core/TensorOptions.h>
-#include <torch/types.h>
+#include <algorithm>
+#include <limits>
 
 // creates an array of the history boards.
 std::array<Position, HISTORY_BOARDS> constructHistory(Node *node) {
-  std::array<Position, HISTORY_BOARDS> history = {
-      Position(START_FEN), Position(START_FEN), Position(START_FEN),
-      Position(START_FEN)};
-
-  const Node *current = node;
-  for (int i = 0; i < 4 && current != nullptr; i++) {
-    history[i] = current->position;
-    current = current->parent;
+  History history;
+  const Position start(START_FEN);
+  for (Position &board : history) {
+    board = node ? node->position : start;
+    node = node ? node->parent : nullptr;
   }
-
   return history;
 }
 
-// creates the input planes to be put into DNN.
-// possibly need to normalize some of these features
-torch::Tensor createState(const std::array<Position, HISTORY_BOARDS> &boards,
-                          const torch::Device &device) {
-  // initialize the planes.
-  torch::Tensor boardState = torch::zeros({INPUT_PLANES, 8, 8}).to(device, 0);
+static void encodeBoard(const Position &board, uint64_t *planes) {
+  for (int color = 0; color < 2; ++color) {
+    std::copy_n(board.pieces.data() + color * 8, 6, planes + color * 6);
+  }
+  constexpr auto full = std::numeric_limits<uint64_t>::max();
+  planes[12] = board.has_repetition(Position::TWO_FOLD) ? full : 0;
+  planes[13] = board.has_repetition(Position::THREE_FOLD) ? full : 0;
+}
 
-  for (int i = 0; i < HISTORY_BOARDS; i++) {
-    for (int pieceType = 0; pieceType < 6; pieceType++) {
-      for (int color = 0; color < 2; color++) {
-        uint64_t pieceBoard = boards[i].pieces[pieceType + color * 8];
+static std::array<float, 7> encodeScalars(const Position &board) {
+  return {static_cast<float>(board.turn()),
+          board.moves() / 100.0f,
+          static_cast<float>(board.king_and_oo_rook_not_moved<WHITE>()),
+          static_cast<float>(board.king_and_ooo_rook_not_moved<WHITE>()),
+          static_cast<float>(board.king_and_oo_rook_not_moved<BLACK>()),
+          static_cast<float>(board.king_and_ooo_rook_not_moved<BLACK>()),
+          board.fifty_move_rule() / 100.0f};
+}
 
-        // loop to pop every bit from bitboard.
-        while (pieceBoard != 0) {
-          int index = __builtin_ctzll(pieceBoard);
-          boardState[i * 14 + color * 6 + pieceType][index / 8][index % 8] = 1;
+StateFeatures encodeFeatures(const Node *node) {
+  static const Position start(START_FEN);
+  StateFeatures features;
+  features.scalars = encodeScalars(node ? node->position : start);
+  for (int i = 0; i < HISTORY_BOARDS; ++i) {
+    encodeBoard(node ? node->position : start,
+                features.bitboards.data() + i * 14);
+    node = node ? node->parent : nullptr;
+  }
+  return features;
+}
 
-          pieceBoard ^= 1ULL << index;
-        }
-      }
-    }
-    // repetition boards.
-    if (boards[i].has_repetition(Position::TWO_FOLD)) {
-      boardState[i * 14 + 12] = torch::ones({8, 8});
-    }
-    if (boards[i].has_repetition(Position::THREE_FOLD)) {
-      boardState[i * 14 + 13] = torch::ones({8, 8});
+static torch::Tensor expandFeatures(const StateFeatures &features,
+                                    const torch::Device &device) {
+  auto state = torch::empty({INPUT_PLANES, 8, 8},
+                            torch::TensorOptions().dtype(torch::kFloat32));
+  auto *out = state.data_ptr<float>();
+  for (const uint64_t bits : features.bitboards) {
+    for (int square = 0; square < 64; ++square) {
+      *out++ = static_cast<float>((bits >> square) & 1ULL);
     }
   }
+  for (const float scalar : features.scalars) {
+    std::fill_n(out, 64, scalar);
+    out += 64;
+  }
+  return state.to(device);
+}
 
-  // situational boards.
+torch::Tensor createState(const Node *node, const torch::Device &device) {
+  return expandFeatures(encodeFeatures(node), device);
+}
 
-  // current turn.
-  boardState[14 * HISTORY_BOARDS] =
-      boards[0].turn() == WHITE ? torch::zeros({8, 8}) : torch::ones({8, 8});
-
-  // halfmove count.
-  boardState[14 * HISTORY_BOARDS + 1] =
-      torch::full({8, 8}, boards[0].moves() / 100.0f);
-
-  // castling.
-  boardState[14 * HISTORY_BOARDS + 2] =
-      boards[0].king_and_oo_rook_not_moved<WHITE>() ? torch::ones({8, 8})
-                                                    : torch::zeros({8, 8});
-  boardState[14 * HISTORY_BOARDS + 3] =
-      boards[0].king_and_ooo_rook_not_moved<WHITE>() ? torch::ones({8, 8})
-                                                     : torch::zeros({8, 8});
-  boardState[14 * HISTORY_BOARDS + 4] =
-      boards[0].king_and_oo_rook_not_moved<BLACK>() ? torch::ones({8, 8})
-                                                    : torch::zeros({8, 8});
-  boardState[14 * HISTORY_BOARDS + 5] =
-      boards[0].king_and_ooo_rook_not_moved<BLACK>() ? torch::ones({8, 8})
-                                                     : torch::zeros({8, 8});
-
-  // fifty move rule. fifty_move_rule() returns the move count where there
-  // hasn't been a pawn push or capture.
-  boardState[14 * HISTORY_BOARDS + 6] =
-      torch::full({8, 8}, boards[0].fifty_move_rule() / 100.0f);
-
-  return boardState;
+torch::Tensor createState(const History &boards, const torch::Device &device) {
+  StateFeatures features;
+  features.scalars = encodeScalars(boards[0]);
+  for (int i = 0; i < HISTORY_BOARDS; ++i) {
+    encodeBoard(boards[i], features.bitboards.data() + i * 14);
+  }
+  return expandFeatures(features, device);
 }

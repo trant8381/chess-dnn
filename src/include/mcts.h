@@ -1,20 +1,24 @@
 #pragma once
 
-#include "dnn.h"
 #include "move_gen.h"
 #include "node.h"
-
-struct Batch {
-  std::vector<torch::Tensor> nnInputs;
-  std::vector<Node *> nodes;
-};
+#include "predictor.h"
 
 struct GlobalData {
   uint32_t currBatchNum = 0;
-  Batch batch = {};
-  const torch::Device device;
+  // This game's pending evaluations for the current collect epoch. Waves
+  // may pipeline up to a few deep (see MAX_IN_FLIGHT_WAVES in mcts.cpp): a
+  // worker pushes newly found unevaluated leaves here as it discovers them;
+  // grouping them into forward passes is decided by the central predictor,
+  // never by the game.
+  std::vector<std::shared_ptr<Request>> requests;
+  Predictor *predictor;
+  [[maybe_unused]] const torch::Device device;
+  // Runtime-tunable search budget; defaults to constants.h SIMULATIONS.
+  int simulations = SIMULATIONS;
 
-  GlobalData(const torch::Device &_device) : device(_device) {};
+  GlobalData(const torch::Device &_device, Predictor *_predictor)
+      : predictor(_predictor), device(_device) {};
 };
 
 static constexpr bool POLICY_IS_LOGITS = true;
@@ -27,8 +31,7 @@ struct Sample {
 Sample makeSample(Node *root);
 float terminalValue(Midnight::Position &board);
 
-Node *getNextMove(Node *node, DNN &model, float temperature, GlobalData &g);
-float terminalValue(Midnight::Position &board);
+Node *getNextMove(Node *node, float temperature, GlobalData &g);
 bool isTerminal(Midnight::Position &board);
 int policyIndex(Midnight::Position &board, Midnight::Move move);
 std::vector<Midnight::Move> createMovelistVec(Midnight::Position board);

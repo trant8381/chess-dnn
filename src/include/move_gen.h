@@ -5,7 +5,9 @@
 #include <array>
 #include <bitset>
 #include <cassert>
+#include <charconv>
 #include <cstdint>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1607,7 +1609,7 @@ private:
   static constexpr Bitboard NO_CASTLING_MASK = 0x9100000000000091;
 
   Bitboard from_to{};
-  u16 moveCount{};
+  u32 moveCount{};
   Piece captured{};
   Square ep_square = NO_SQUARE;
   u16 fifty_move_rule{};
@@ -1624,9 +1626,7 @@ private:
 
   array<Piece, NSQUARES> board{};
 
-  static constexpr i16 POSITION_STATE_SIZE = 1000;
-
-  Stack<PositionState, POSITION_STATE_SIZE> state_history{};
+  std::vector<PositionState> state_history;
 
   static constexpr bool ENABLE_HASH_UPDATE = true;
   static constexpr bool DISABLE_HASH_UPDATE = false;
@@ -1641,6 +1641,7 @@ private:
   inline void reset();
 
   [[nodiscard]] u8 castling_state(Bitboard from_to) const;
+  [[nodiscard]] inline Square repetition_ep_square() const;
 
 public:
   array<Bitboard, NPIECES> pieces{};
@@ -1648,20 +1649,20 @@ public:
   explicit Position(const std::string &fen);
 
   [[nodiscard]] inline u16 fifty_move_rule() const {
-    return state_history.peek().fifty_move_rule;
+    return state_history.back().fifty_move_rule;
   }
   [[nodiscard]] inline Square ep_square() const {
-    return state_history.peek().ep_square;
+    return state_history.back().ep_square;
   }
   [[nodiscard]] inline ZobristHash hash() const {
-    return state_history.peek().hash;
+    return state_history.back().hash;
   }
   [[nodiscard]] inline Bitboard from_to() const {
-    return state_history.peek().from_to;
+    return state_history.back().from_to;
   }
   [[nodiscard]] inline Color turn() const { return side; }
-  [[nodiscard]] inline u16 moves() const {
-    return state_history.peek().moveCount;
+  [[nodiscard]] inline u32 moves() const {
+    return state_history.back().moveCount;
   }
 
   enum Repetition : i32 { TWO_FOLD, THREE_FOLD };
@@ -1764,13 +1765,13 @@ inline void Position::place_piece(Piece piece, Square square) {
   pieces[piece] |= square_to_bitboard(square);
   board[square] = piece;
   if constexpr (update_hash) {
-    state_history.top().hash ^= ZOBRIST_PIECE_SQUARE[piece][square];
+    state_history.back().hash ^= ZOBRIST_PIECE_SQUARE[piece][square];
   }
 }
 
 template <bool update_hash> inline void Position::remove_piece(Square square) {
   if constexpr (update_hash) {
-    state_history.top().hash ^= ZOBRIST_PIECE_SQUARE[piece_at(square)][square];
+    state_history.back().hash ^= ZOBRIST_PIECE_SQUARE[piece_at(square)][square];
   }
   pieces[piece_at(square)] &= ~square_to_bitboard(square);
   board[square] = NO_PIECE;
@@ -1815,7 +1816,7 @@ inline std::string Position::fen() const {
 
   std::string castling_rights;
   const Bitboard set_castling_state =
-      castling_state(state_history.peek().from_to);
+      castling_state(state_history.back().from_to);
   if ((set_castling_state >> 3) & 0b1)
     castling_rights += "K";
   if ((set_castling_state >> 2) & 0b1)
@@ -1831,9 +1832,7 @@ inline std::string Position::fen() const {
       << (ep_square() == NO_SQUARE
               ? " -"
               : " " + std::string(SQ_TO_STRING[ep_square()]))
-      << " "
-      << "0" << " "
-      << "1";
+      << ' ' << fifty_move_rule() << ' ' << moves() / 2 + 1;
   return fen.str();
 }
 
@@ -1841,12 +1840,12 @@ inline void Position::set_fen(const std::string &fen_string) {
   reset();
 
   // Push empty state to state history.
-  state_history.push({});
+  state_history.push_back({});
 
   std::vector<std::string> fen_tokens = split(fen_string, " ");
 
-  if (fen_tokens.size() < 4) {
-    throw std::invalid_argument("Fen is missing fields. ");
+  if (fen_tokens.size() != 4 && fen_tokens.size() != 6) {
+    throw std::invalid_argument("FEN must contain four or six fields");
   }
 
   const std::string position = fen_tokens[0];
@@ -1854,48 +1853,125 @@ inline void Position::set_fen(const std::string &fen_string) {
   const std::string castling = fen_tokens[2];
   const std::string en_passant = fen_tokens[3];
 
-  const std::string half_move_clock =
-      fen_tokens.size() > 4 ? fen_tokens[4] : "0";
-  const std::string full_move_counter =
-      fen_tokens.size() > 4 ? fen_tokens[5] : "1";
-
+  if (player != "w" && player != "b") {
+    throw std::invalid_argument("Invalid FEN side to move");
+  }
   side = player == "w" ? WHITE : BLACK;
-
-  state_history.top().hash ^= ZOBRIST_COLOR[side];
-
-  Square square = a8;
-
-  for (char ch : position) {
-    if (isdigit(ch))
-      square += std::stoi(std::string(1, ch)) * EAST;
-    else if (ch == '/')
-      square += SOUTH_SOUTH;
-    else
-      place_piece<ENABLE_HASH_UPDATE>(piece_from_char(ch), square++);
+  if (fen_tokens.size() == 6) {
+    auto parseClock = [](const std::string &text) {
+      u32 value = 0;
+      const auto end = text.data() + text.size();
+      const auto parsed = std::from_chars(text.data(), end, value);
+      if (parsed.ec != std::errc{} || parsed.ptr != end) {
+        throw std::invalid_argument("Invalid FEN move clock");
+      }
+      return value;
+    };
+    const u32 half = parseClock(fen_tokens[4]);
+    const u32 full = parseClock(fen_tokens[5]);
+    if (half >= std::numeric_limits<u16>::max() || full == 0 ||
+        full > std::numeric_limits<u32>::max() / 2) {
+      throw std::invalid_argument("FEN move clock out of range");
+    }
+    state_history.back().fifty_move_rule = static_cast<u16>(half);
+    state_history.back().moveCount = (full - 1) * 2 + side;
   }
 
-  state_history.top().from_to = PositionState::NO_CASTLING_MASK;
+  state_history.back().hash ^= ZOBRIST_COLOR[side];
+
+  Rank rank = RANK8;
+  File file = AFILE;
+  for (char ch : position) {
+    if (ch == '/') {
+      if (rank == RANK1 || file != NFILES) {
+        throw std::invalid_argument("Invalid FEN rank separator");
+      }
+      --rank;
+      file = AFILE;
+    } else if (ch >= '1' && ch <= '8') {
+      file += ch - '0';
+      if (file > NFILES) throw std::invalid_argument("FEN rank is too long");
+    } else {
+      const auto piece = piece_from_char(ch);
+      if (piece == NO_PIECE || file == NFILES) {
+        throw std::invalid_argument("Invalid FEN piece placement");
+      }
+      place_piece<ENABLE_HASH_UPDATE>(piece, create_square(file++, rank));
+    }
+  }
+  if (rank != RANK1 || file != NFILES ||
+      pop_count(occupancy<WHITE, KING>()) != 1 ||
+      pop_count(occupancy<BLACK, KING>()) != 1) {
+    throw std::invalid_argument("Invalid FEN board");
+  }
+
+  state_history.back().from_to = PositionState::NO_CASTLING_MASK;
   for (char c : castling) {
     if (c == 'K')
-      state_history.top().from_to &= ~PositionState::WHITE_OO_BANNED_MASK;
+      state_history.back().from_to &= ~PositionState::WHITE_OO_BANNED_MASK;
     else if (c == 'Q')
-      state_history.top().from_to &= ~PositionState::WHITE_OOO_BANNED_MASK;
+      state_history.back().from_to &= ~PositionState::WHITE_OOO_BANNED_MASK;
     else if (c == 'k')
-      state_history.top().from_to &= ~PositionState::BLACK_OO_BANNED_MASK;
+      state_history.back().from_to &= ~PositionState::BLACK_OO_BANNED_MASK;
     else if (c == 'q')
-      state_history.top().from_to &= ~PositionState::BLACK_OOO_BANNED_MASK;
+      state_history.back().from_to &= ~PositionState::BLACK_OOO_BANNED_MASK;
+    else if (castling != "-")
+      throw std::invalid_argument("Invalid FEN castling rights");
   }
-  state_history.top().hash ^=
-      ZOBRIST_CASTLING_RIGHTS[castling_state(state_history.top().from_to)];
+  const auto rights = castling_state(state_history.back().from_to);
+  if (((rights & (WHITE_OO | WHITE_OOO)) && piece_at(e1) != WHITE_KING) ||
+      ((rights & (BLACK_OO | BLACK_OOO)) && piece_at(e8) != BLACK_KING) ||
+      ((rights & WHITE_OO) && piece_at(h1) != WHITE_ROOK) ||
+      ((rights & WHITE_OOO) && piece_at(a1) != WHITE_ROOK) ||
+      ((rights & BLACK_OO) && piece_at(h8) != BLACK_ROOK) ||
+      ((rights & BLACK_OOO) && piece_at(a8) != BLACK_ROOK)) {
+    throw std::invalid_argument("FEN castling rights need a king and rook");
+  }
+  state_history.back().hash ^= ZOBRIST_CASTLING_RIGHTS[rights];
 
-  if (en_passant.size() > 1) {
-    auto s =
-        create_square(File(en_passant[0] - 'a'), Rank(en_passant[1] - '1'));
-    state_history.top().ep_square = s;
-  } else {
-    state_history.top().ep_square = NO_SQUARE;
+  if (en_passant != "-") {
+    if (en_passant.size() != 2 || en_passant[0] < 'a' || en_passant[0] > 'h' ||
+        en_passant[1] != (side == WHITE ? '6' : '3')) {
+      throw std::invalid_argument("Invalid FEN en passant square");
+    }
+    const Square ep = create_square(File(en_passant[0] - 'a'),
+                                    Rank(en_passant[1] - '1'));
+    const Square pawn = ep + (side == WHITE ? SOUTH : NORTH);
+    if (piece_at(ep) != NO_PIECE ||
+        piece_at(pawn) != (side == WHITE ? BLACK_PAWN : WHITE_PAWN)) {
+      throw std::invalid_argument("FEN en passant square needs a double-pushed pawn");
+    }
+    state_history.back().ep_square = ep;
   }
-  state_history.top().hash ^= ZOBRIST_EP_SQUARE[state_history.top().ep_square];
+  state_history.back().hash ^= ZOBRIST_EP_SQUARE[repetition_ep_square()];
+}
+
+inline Square Position::repetition_ep_square() const {
+  const Square ep = ep_square();
+  if (ep == NO_SQUARE || rank_of(ep) != (side == WHITE ? RANK6 : RANK3)) {
+    return NO_SQUARE;
+  }
+  const auto legalFor = [this, ep]<Color color>() {
+    const Bitboard captured = square_to_bitboard(ep + relative_dir<color, SOUTH>());
+    if (!(captured & occupancy<~color, PAWN>()) || piece_at(ep) != NO_PIECE) {
+      return false;
+    }
+    Bitboard candidates = tables::attacks<PAWN, ~color>(ep) & occupancy<color, PAWN>();
+    const Bitboard king = occupancy<color, KING>();
+    if (!king) return false;
+    while (candidates) {
+      const Bitboard from = square_to_bitboard(pop_lsb(candidates));
+      const Bitboard after = ((occupancy<WHITE>() | occupancy<BLACK>()) &
+                              ~(captured | from)) | square_to_bitboard(ep);
+      if (!(attackers_of<~color>(lsb(king), after) & ~captured)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool legal = side == WHITE ? legalFor.template operator()<WHITE>()
+                                   : legalFor.template operator()<BLACK>();
+  return legal ? ep : NO_SQUARE;
 }
 
 inline std::ostream &operator<<(std::ostream &os, const Position &p) {
@@ -1922,7 +1998,7 @@ inline bool Position::has_repetition(Repetition fold) const {
   const i32 hash_hist_size = static_cast<int>(state_history.size());
   const u64 current_hash = hash();
   for (i32 idx = hash_hist_size - 3;
-       idx >= 0 && idx >= hash_hist_size - fifty_move_rule(); idx -= 2) {
+       idx >= 0 && idx >= hash_hist_size - 1 - fifty_move_rule(); idx -= 2) {
     ZobristHash stack_hash = state_history[idx].hash;
     if (stack_hash == current_hash)
       count += 1;
@@ -1934,14 +2010,14 @@ inline bool Position::has_repetition(Repetition fold) const {
 
 template <Color color> inline void Position::play(Move move) {
   PositionState next_state = {};
-  next_state.from_to = state_history.peek().from_to |
+  next_state.from_to = state_history.back().from_to |
                        square_to_bitboard(move.from()) |
                        square_to_bitboard(move.to());
   next_state.captured = piece_at(move.to());
-  next_state.hash = state_history.peek().hash;
-  next_state.fifty_move_rule = state_history.peek().fifty_move_rule + 1;
+  next_state.hash = state_history.back().hash;
+  next_state.fifty_move_rule = state_history.back().fifty_move_rule + 1;
   next_state.ep_square = NO_SQUARE;
-  next_state.moveCount = state_history.peek().fifty_move_rule + 1;
+  next_state.moveCount = state_history.back().moveCount + 1;
 
   if (move.is_capture() || type_of(piece_at(move.from())) == PAWN)
     next_state.fifty_move_rule = 0;
@@ -1949,11 +2025,11 @@ template <Color color> inline void Position::play(Move move) {
   next_state.hash ^= ZOBRIST_COLOR[~color];
   next_state.hash ^= ZOBRIST_COLOR[color];
   next_state.hash ^=
-      ZOBRIST_CASTLING_RIGHTS[castling_state(state_history.peek().from_to)];
+      ZOBRIST_CASTLING_RIGHTS[castling_state(state_history.back().from_to)];
   next_state.hash ^=
       ZOBRIST_CASTLING_RIGHTS[castling_state(next_state.from_to)];
-  next_state.hash ^= ZOBRIST_EP_SQUARE[state_history.peek().ep_square];
-  state_history.push(next_state);
+  next_state.hash ^= ZOBRIST_EP_SQUARE[repetition_ep_square()];
+  state_history.push_back(next_state);
 
   if (move.type() & CAPTURE_TYPE && move.type() != ENPASSANT)
     remove_piece<ENABLE_HASH_UPDATE>(move.to());
@@ -1962,7 +2038,7 @@ template <Color color> inline void Position::play(Move move) {
   MoveType type = move.type();
   switch (type) {
   case DOUBLE_PUSH:
-    state_history.top().ep_square = move.from() + relative_dir<color, NORTH>();
+    state_history.back().ep_square = move.from() + relative_dir<color, NORTH>();
     break;
   case OO:
     if constexpr (color == WHITE)
@@ -1978,7 +2054,7 @@ template <Color color> inline void Position::play(Move move) {
     break;
   case ENPASSANT:
     remove_piece<ENABLE_HASH_UPDATE>(move.to() + relative_dir<color, SOUTH>());
-    state_history.top().captured = make_piece<~color, PAWN>();
+    state_history.back().captured = make_piece<~color, PAWN>();
     break;
   case PR_KNIGHT | CAPTURE_TYPE:
   case PR_KNIGHT:
@@ -2003,15 +2079,18 @@ template <Color color> inline void Position::play(Move move) {
   default:
     break;
   }
-  state_history.top().hash ^= ZOBRIST_EP_SQUARE[state_history.peek().ep_square];
   side = ~side;
+  state_history.back().hash ^= ZOBRIST_EP_SQUARE[repetition_ep_square()];
 }
 
 template <Color color> inline void Position::undo(Move move) {
-  PositionState old_state = state_history.pop();
+  const PositionState old_state = state_history.back();
+  state_history.pop_back();
 
   move_piece<DISABLE_HASH_UPDATE>(move.to(), move.from());
-  place_piece<DISABLE_HASH_UPDATE>(old_state.captured, move.to());
+  if (old_state.captured != NO_PIECE && move.type() != ENPASSANT) {
+    place_piece<DISABLE_HASH_UPDATE>(old_state.captured, move.to());
+  }
 
   MoveType type = move.type();
   switch (type) {
@@ -2028,7 +2107,6 @@ template <Color color> inline void Position::undo(Move move) {
       move_piece<DISABLE_HASH_UPDATE>(d8, a8);
     break;
   case ENPASSANT:
-    remove_piece<DISABLE_HASH_UPDATE>(move.to());
     place_piece<DISABLE_HASH_UPDATE>(make_piece<~color, PAWN>(),
                                      move.to() + relative_dir<color, SOUTH>());
     break;
@@ -2051,20 +2129,25 @@ template <Color color> inline void Position::undo(Move move) {
 
 template <Color color> inline void Position::play_null() {
   PositionState next_state = {};
-  next_state.from_to = state_history.peek().from_to;
+  next_state.from_to = state_history.back().from_to;
   next_state.captured = NO_PIECE;
-  next_state.hash = state_history.peek().hash;
-  next_state.fifty_move_rule = state_history.peek().fifty_move_rule + 1;
+  next_state.hash = state_history.back().hash;
+  next_state.fifty_move_rule = state_history.back().fifty_move_rule + 1;
   next_state.ep_square = NO_SQUARE;
+  next_state.moveCount = state_history.back().moveCount + 1;
 
   next_state.hash ^= ZOBRIST_COLOR[~color];
   next_state.hash ^= ZOBRIST_COLOR[color];
+  next_state.hash ^= ZOBRIST_EP_SQUARE[repetition_ep_square()];
+  next_state.hash ^= ZOBRIST_EP_SQUARE[NO_SQUARE];
 
-  state_history.push(next_state);
+  state_history.push_back(next_state);
+  side = ~side;
 }
 
 template <Color color> inline void Position::undo_null() {
-  state_history.pop();
+  state_history.pop_back();
+  side = ~side;
 }
 
 /* ------------------------ DEFINE MOVE GENERATION TYPE ------------------------
@@ -2420,7 +2503,8 @@ inline bool MoveList<color, move_gen_type>::push_pawn_knight_check_captures(
   switch (board_.piece_at(checker_square)) {
   case make_piece<~color, PAWN>():
     // The checker was a double pushed pawn
-    if (checker == shift_relative<color, SOUTH>(square_to_bitboard(epsq))) {
+    if (epsq != NO_SQUARE &&
+        checker == shift_relative<color, SOUTH>(square_to_bitboard(epsq))) {
       // We can ep capture the double pushed pawn as it is not pinned.
       ep_checker_captures = tables::attacks<PAWN, ~color>(epsq) &
                             board_.occupancy<color, PAWN>() & ~pinned;

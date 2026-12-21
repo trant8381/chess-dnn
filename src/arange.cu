@@ -9,10 +9,10 @@ __global__ void arange_kernel(uint64_t *arr, int n, float start, float step) {
   }
 }
 
-void arange(int N, uint64_t *result) {
+void arange(int N, uint64_t *result, cudaStream_t stream) {
   int blockSize = 64;
   int numBlocks = (N + blockSize - 1) / blockSize;
 
-  arange_kernel<<<numBlocks, blockSize>>>(result, N, 0.0f, 1.0f);
+  arange_kernel<<<numBlocks, blockSize, 0, stream>>>(result, N, 0.0f, 1.0f);
   handleCUDAErrors();
 }

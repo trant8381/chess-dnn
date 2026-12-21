@@ -1,78 +1,41 @@
 #include "create_state_fast.h"
 #include "arange.cuh"
 #include "batch_and_ne.cuh"
-#include "move_gen.h"
+#include "create_state.h"
 #include "sq.cuh"
 #include <c10/core/ScalarType.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <torch/torch.h>
 #include <vector>
 
-// creates an array of the history boards.
-NNInputBatch constructHistoryFast(std::vector<Node *> nodes) {
-  NNInputBatch input;
-  Histories &histories = input.histories;
-  std::vector<std::array<float, 7>> &scalars = input.scalars;
-
-  for (Node *node : nodes) {
-    std::array<uint64_t, HISTORY_BOARDS * 14> history = {0};
-    const Midnight::Position &board = node->position;
-    const Node *current = node;
-
-    auto createBoards = [&](const Midnight::Position &board, const int &i) {
-      for (int color = 0; color < 2; color++) {
-        for (int pieceType = 0; pieceType < 6; pieceType++) {
-          history[i * 14 + color * 6 + pieceType] =
-              board.pieces[color * 8 + pieceType];
-        }
-      }
-      history[i * 14 + 12] =
-          board.has_repetition(Midnight::Position::TWO_FOLD) *
-          0xffffffffffffffff;
-      history[i * 14 + 13] =
-          board.has_repetition(Midnight::Position::THREE_FOLD) *
-          0xffffffffffffffff;
-    };
-
-    for (int i = 0; i < 4; i++) {
-      if (current) {
-        createBoards(current->position, i);
-      } else {
-        for (int j = 0; i + j < 4; j++) {
-          createBoards(START_POS, i + j);
-        }
-        break;
-      }
-      current = current->parent;
-    }
-
-    histories.push_back(std::move(history));
-    scalars.push_back(
-        {board.fifty_move_rule() / 100.0f, board.moves() / 100.0f,
-         static_cast<float>(board.turn()),
-         static_cast<float>(
-             board.king_and_oo_rook_not_moved<Midnight::WHITE>()),
-         static_cast<float>(
-             board.king_and_ooo_rook_not_moved<Midnight::WHITE>()),
-         static_cast<float>(
-             board.king_and_oo_rook_not_moved<Midnight::BLACK>()),
-         static_cast<float>(
-             board.king_and_ooo_rook_not_moved<Midnight::BLACK>())});
-  }
-
-  return input;
-}
-
 torch::Tensor createStateFast(const std::vector<Node *> &nodes,
                               const torch::Device &device) {
-  NNInputBatch input = constructHistoryFast(nodes);
+  const c10::cuda::CUDAGuard guard(device);
+  const auto stream = c10::cuda::getCurrentCUDAStream().stream();
   const long B = nodes.size();
+  if (B == 0) {
+    return torch::empty(
+        {0, INPUT_PLANES, 8, 8},
+        torch::TensorOptions().dtype(torch::kFloat32).device(device));
+  }
+
+  std::vector<decltype(StateFeatures::bitboards)> histories;
+  std::vector<decltype(StateFeatures::scalars)> scalars;
+  histories.reserve(nodes.size());
+  scalars.reserve(nodes.size());
+  for (const Node *node : nodes) {
+    const auto features = encodeFeatures(node);
+    histories.push_back(features.bitboards);
+    scalars.push_back(features.scalars);
+  }
 
   torch::Tensor batch =
-      torch::from_blob((void *)input.histories.data(), {B, HISTORY_BOARDS * 14},
+      torch::from_blob(histories.data(), {B, HISTORY_BOARDS * 14},
                        torch::TensorOptions().dtype(torch::kUInt64))
           .to(device);
-  torch::Tensor mask =
-      torch::empty(64, torch::TensorOptions().dtype(torch::kUInt64)).to(device);
+  torch::Tensor mask = torch::empty(
+      {64}, torch::TensorOptions().dtype(torch::kUInt64).device(device));
   torch::Tensor binPlanes =
       torch::empty({B, HISTORY_BOARDS * 14, 8, 8},
                    torch::TensorOptions().dtype(torch::kFloat).device(device));
@@ -81,11 +44,11 @@ torch::Tensor createStateFast(const std::vector<Node *> &nodes,
   uint64_t *batchPtr = batch.data_ptr<uint64_t>();
   float *binPlanesPtr = binPlanes.data_ptr<float>();
 
-  arange(64, maskPtr);
-  sq(64, maskPtr);
-  batch_and_ne(B, maskPtr, batchPtr, binPlanesPtr);
+  arange(64, maskPtr, stream);
+  sq(64, maskPtr, stream);
+  batch_and_ne(B, maskPtr, batchPtr, binPlanesPtr, stream);
   torch::Tensor scalar_vals =
-      torch::from_blob(input.scalars.data(), {B, 7},
+      torch::from_blob(scalars.data(), {B, 7},
                        torch::TensorOptions().dtype(torch::kFloat))
           .to(device);
 

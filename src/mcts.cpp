@@ -4,7 +4,6 @@
 #include "dnn.h"
 #include "move_gen.h"
 #include <ATen/core/interned_strings.h>
-#include <ATen/ops/zero.h>
 #include <algorithm>
 #include <c10/core/DeviceType.h>
 #include <cassert>
@@ -12,19 +11,33 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
-#ifdef HAS_CUDA
-#include "create_state_fast.h"
+
+// "N" in the paper: maximum number of tree descents used by one collect epoch.
+static constexpr int MAX_DESCENTS = 500;
+
+#ifndef MAX_IN_FLIGHT_WAVES
+// Pipelining depth: how many evaluation waves one game may have outstanding
+// before it must attach the oldest. While an earlier wave is still on the
+// GPU, the game keeps descending through virtual-mean values for the next
+// wave instead of blocking in consume. Deeper pipelining hides more of the
+// predictor's queue latency behind a game's own descents.
+static constexpr int MAX_IN_FLIGHT_WAVES = 2;
 #endif
 
-// Maximum number of positions sent to the network in one forward pass.
-static constexpr int BATCH_SIZE = 32;
-// "N" in the paper: maximum number of tree descents used to try to fill a batch.
-static constexpr int MAX_DESCENTS = 500;
+#ifndef MAX_VIRTUAL_DESCENTS
+// Cap on batch-mode descents executed while at least one earlier wave is
+// still in flight (the stale-value descent window pipelining adds on top of
+// the per-wave baseline). Bounds how far selection can wander under virtual
+// values; resets whenever all in-flight waves have been attached.
+static constexpr int MAX_VIRTUAL_DESCENTS =
+    MAX_DESCENTS * MAX_IN_FLIGHT_WAVES + MAX_DESCENTS;
+#endif
 
 struct Statistics {
   float *totalValue;
@@ -34,15 +47,9 @@ struct Statistics {
       : totalValue(_totalValue), visitCount(_visitCount) {}
 };
 
-// Convention used everywhere below:
-//   * totalValue / visitCount of a node hold values seen from the point of view
-//     of the SIDE TO MOVE AT THAT NODE.
-//   * a node's visitCount is therefore both N(s) when the node is the parent
-//     in the bandit and N(s,a) when it is the child.
-//   * every node is updated exactly once per descent, by its own call.
 Statistics getTreeStats(Node *node, bool isBatch, GlobalData &g) {
   if (isBatch) {
-    // Lazily reset the batch-tree statistics once per batch.
+    // Lazily reset the within-epoch ("batch") statistics once per collect epoch.
     if (node->batchNum < g.currBatchNum) {
       node->batchNum = g.currBatchNum;
       node->batch_totalValue = node->totalValue;
@@ -99,16 +106,13 @@ bool insufficientMaterial(Midnight::Position &board) {
   if ((bn + bb == 1) && (wn + wb == 0))
     return true;
 
-  // King + bishop vs king + bishop (same color bishops)
-  if (wb == 1 && bb == 1 && wn == 0 && bn == 0) {
-    // Get bishop square colors
-    int w_sq = __builtin_ctzll(board.pieces[Midnight::WHITE_BISHOP]);
-    int b_sq = __builtin_ctzll(board.pieces[Midnight::BLACK_BISHOP]);
-
-    bool w_dark = ((w_sq ^ (w_sq >> 3)) & 1);
-    bool b_dark = ((b_sq ^ (b_sq >> 3)) & 1);
-
-    return w_dark == b_dark;
+  // With no knights, bishops (including promoted bishops) can never give
+  // mate if every bishop is on the same color complex.
+  if (wn == 0 && bn == 0) {
+    constexpr uint64_t light = 0x55aa55aa55aa55aaULL;
+    const auto bishops = board.pieces[Midnight::WHITE_BISHOP] |
+                         board.pieces[Midnight::BLACK_BISHOP];
+    return (bishops & light) == 0 || (bishops & ~light) == 0;
   }
 
   return false;
@@ -134,16 +138,17 @@ float terminalValue(Midnight::Position &board) {
   uint64_t whiteKingBoard = board.pieces[Midnight::WHITE_KING];
   uint64_t blackKingBoard = board.pieces[Midnight::BLACK_KING];
 
-  if (createMovelistVec(board).size() == 0) {
+  if (createMovelistVec(board).empty()) {
+    const auto occupied = board.occupancy();
     if (board.turn() == Midnight::WHITE &&
         board.attackers_of<Midnight::BLACK>(
             Midnight::Square(__builtin_ctzll(whiteKingBoard)),
-            whiteKingBoard)) {
+            occupied)) {
       return -1.0f;
     } else if (board.turn() == Midnight::BLACK &&
                board.attackers_of<Midnight::WHITE>(
                    Midnight::Square(__builtin_ctzll(blackKingBoard)),
-                   blackKingBoard)) {
+                   occupied)) {
       return -1.0f;
     } else {
       return 0.0f;
@@ -162,22 +167,6 @@ float terminalValue(Midnight::Position &board) {
 static const int KDX[8] = {1, 2, 2, 1, -1, -2, -2, -1};
 static const int KDY[8] = {2, 1, -1, -2, -2, -1, 1, 2};
 
-// returns the index for the policy tensor that corresponds to a move on the
-// board.
-//
-// The return type was changed from float to int (it is used as a tensor
-// index). The body is deliberately unchanged because it has to match the
-// encoding the network was trained with. Things to verify against your
-// training pipeline:
-//   1. direction is in 1..8, so direction * 7 + distance spans 7..62 and the
-//      direction == 8 (down-left) moves collide with the knight planes
-//      56..63. (direction - 1) * 7 + distance would give 0..55.
-//   2. for black, direction - 3 is 3..5, so 64 + piece * 3 + 3..5 can run past
-//      plane 72 into the next square's planes.
-//   3. (move.type() & 0b0111) != PR_QUEEN is always true if PR_QUEEN has the
-//      high bit set (0b1011 in Surge-style move flags), which would encode
-//      queen promotions as underpromotions. (type & 0b0011) != 0b0011 is the
-//      usual test.
 int policyIndex(Position &board, Move move) {
   Piece piece = board.piece_at(move.from());
   PieceType pieceType = static_cast<PieceType>(piece % 8);
@@ -210,18 +199,12 @@ int policyIndex(Position &board, Move move) {
   return move.from() * 73 + moveType;
 }
 
-// Adds one real visit to `node`. `value` is from the point of view of the side
-// to move at `node`.
 static void backup(Node *node, float value, bool batchMode, GlobalData &g) {
   Statistics s = getTreeStats(node, batchMode, g);
   *s.totalValue += value;
   *s.visitCount += 1;
 }
 
-// Virtual mean (batch tree only): add VL visits that carry the node's current
-// mean, so its mean stays the same but its visit count grows. This pushes the
-// next descent of the same batch towards other leaves. `fallbackMean` is used
-// for a node that has no statistics yet.
 static void virtualMean(Node *node, float fallbackMean, GlobalData &g) {
   Statistics s = getTreeStats(node, true, g);
   float mean = *s.visitCount > 0 ? *s.totalValue / *s.visitCount : fallbackMean;
@@ -229,22 +212,8 @@ static void virtualMean(Node *node, float fallbackMean, GlobalData &g) {
   *s.visitCount += VL;
 }
 
-// One descent. Returns the value of `node` from the point of view of the side
-// to move at `node`, or UNKNOWN if the descent ended on a position that has
-// not been evaluated by the network yet.
-//
-// batchMode == true : descent in the scratch (batch) statistics. Unknown leaves
-//                     are queued for the next forward pass and penalised with
-//                     the virtual mean.
-// batchMode == false: descent in the real statistics. Unknown leaves change
-//                     nothing.
-//
-// `ownMean` is the parent's estimate of this node's mean (from this node's own
-// point of view). It is only used by the virtual mean of an unvisited leaf.
 float batchPUCT(Node *node, bool batchMode, GlobalData &g,
                 float ownMean = 0.0f) {
-  Batch &batch = g.batch;
-
   if (isTerminal(node->position)) {
     float value = terminalValue(node->position);
     backup(node, value, batchMode, g);
@@ -261,13 +230,17 @@ float batchPUCT(Node *node, bool batchMode, GlobalData &g,
     if (node->valueEval == INFINITY) {
       // Not evaluated by the network yet.
       if (batchMode) {
-        if (std::find(batch.nodes.begin(), batch.nodes.end(), node) ==
-            batch.nodes.end()) {
-          batch.nodes.push_back(node);
-          if (g.device == torch::kCPU) {
-            batch.nnInputs.push_back(
-                createState(constructHistory(node), g.device));
+        if (!node->pendingEval) {
+          // Arbitrarily push into the central inference queue; the predictor
+          // decides the grouping together with other games' requests.
+          auto &slot = g.requests.emplace_back();
+          try {
+            slot = g.predictor->enqueue(node);
+          } catch (...) {
+            g.requests.pop_back();
+            throw;
           }
+          node->pendingEval = true;
         }
         virtualMean(node, ownMean, g);
       }
@@ -334,38 +307,54 @@ float batchPUCT(Node *node, bool batchMode, GlobalData &g,
   return value;
 }
 
-void getBatch(Node *root, GlobalData &g, int maxBatch) {
-  Batch &batch = g.batch;
-
-  for (int i = 0;
-       i < MAX_DESCENTS && static_cast<int>(batch.nodes.size()) < maxBatch;
+// Submits a wave of leaves: batch-mode descents enqueue up to `quota` newly
+// found unevaluated leaves into the central predictor queue, descending
+// through already-pending leaves via virtual means. Returns the number of
+// descents performed, which may exceed the number of enqueues.
+int collect(Node *root, GlobalData &g, int quota) {
+  auto &requests = g.requests;
+  const size_t waveStart = requests.size();
+  int descents = 0;
+  for (int i = 0; i < MAX_DESCENTS &&
+                  requests.size() - waveStart < static_cast<size_t>(quota);
        i++) {
     batchPUCT(root, true, g);
+    descents++;
   }
+  return descents;
 }
 
-void putBatch(Node *root, Eval &outputs, GlobalData &g) {
-  Batch &batch = g.batch;
-  std::vector<Node *> &nodes = batch.nodes;
+// Waits for the oldest in-flight wave's evaluations to arrive from the
+// central predictor (they may be split across several forward passes),
+// attaches them to their nodes, removes them from the pending list, then
+// folds the results into the real tree statistics. Only the oldest `n` of
+// `g.requests` is consumed, leaving later waves attached for a later call.
+void consumeWave(Node *root, GlobalData &g, size_t n) {
+  std::vector<std::shared_ptr<Request>> &requests = g.requests;
+  if (n > requests.size()) {
+    n = requests.size();
+  }
+  if (n == 0) {
+    return;
+  }
 
-  torch::Tensor policyCpu =
-      outputs.policy.to(torch::kCPU, torch::kFloat32)
-          .reshape({static_cast<int64_t>(nodes.size()), -1})
-          .contiguous();
-  torch::Tensor valueCpu = outputs.value.to(torch::kCPU, torch::kFloat32)
-                               .reshape({-1})
-                               .contiguous();
-  auto policy = policyCpu.accessor<float, 2>();
-  auto value = valueCpu.accessor<float, 1>();
+  std::vector<Eval> evals;
+  evals.reserve(n);
+  for (size_t i = 0; i < n; i++) {
+    evals.push_back(requests[i]->future.get());
+  }
 
-  for (size_t i = 0; i < nodes.size(); i++) {
-    Node *node = nodes[i];
+  for (size_t i = 0; i < n; i++) {
+    Node *node = requests[i]->node;
+
     std::vector<Midnight::Move> moves = createMovelistVec(node->position);
+    const float value = evals[i].value.item<float>();
+    auto policy = evals[i].policy.accessor<float, 1>();
 
-    if (moves.empty() || !std::isfinite(value[i])) {
+    if (moves.empty() || !std::isfinite(value)) {
       throw std::runtime_error(
-          "putBatch: unusable network output at " + node->position.fen() +
-          " (value " + std::to_string(value[i]) + ", " +
+          "consume: unusable network output at " + node->position.fen() +
+          " (value " + std::to_string(value) + ", " +
           std::to_string(moves.size()) +
           " legal moves). If the weights diverged, check the training loss.");
     }
@@ -373,7 +362,7 @@ void putBatch(Node *root, Eval &outputs, GlobalData &g) {
     std::vector<float> priors(moves.size());
     float maxLogit = -INFINITY;
     for (size_t k = 0; k < moves.size(); k++) {
-      priors[k] = policy[i][policyIndex(node->position, moves[k])];
+      priors[k] = policy[policyIndex(node->position, moves[k])];
       maxLogit = std::max(maxLogit, priors[k]);
     }
     float sum = 0.0f;
@@ -384,7 +373,7 @@ void putBatch(Node *root, Eval &outputs, GlobalData &g) {
       sum += p;
     }
     if (!std::isfinite(sum)) {
-      throw std::runtime_error("putBatch: non-finite policy output at " +
+      throw std::runtime_error("consume: non-finite policy output at " +
                                node->position.fen());
     }
 
@@ -397,11 +386,12 @@ void putBatch(Node *root, Eval &outputs, GlobalData &g) {
       node->children.insert(new Node(node, {}, newBoard, prior));
     }
 
-    node->valueEval = value[i];
+    node->valueEval = value;
+    node->pendingEval = false;
   }
 
-  batch.nnInputs.clear();
-  batch.nodes.clear();
+  requests.erase(requests.begin(),
+                 requests.begin() + static_cast<std::ptrdiff_t>(n));
 
   for (int i = 0; i < MAX_DESCENTS; i++) {
     if (batchPUCT(root, false, g) == UNKNOWN) {
@@ -449,9 +439,7 @@ static Node *selectMove(Node *root, float temperature) {
 Sample makeSample(Node *root) {
   Sample sample;
   sample.value = 0.0f;
-  sample.input = createState(constructHistory(root), torch::kCPU)
-                     .reshape({INPUT_PLANES, 8, 8})
-                     .contiguous();
+  sample.input = createState(root, torch::kCPU);
 
   uint32_t total = 0;
   for (Node *child : root->children) {
@@ -467,8 +455,9 @@ Sample makeSample(Node *root) {
 
     for (Node *child : root->children) {
       if (child->position.hash() == next.hash()) {
-        sample.policy.push_back({policyIndex(root->position, move),
-                                 static_cast<float>(child->visitCount) / total});
+        sample.policy.push_back(
+            {policyIndex(root->position, move),
+             static_cast<float>(child->visitCount) / total});
         break;
       }
     }
@@ -477,41 +466,98 @@ Sample makeSample(Node *root) {
   return sample;
 }
 
-Node *getNextMove(Node *root, DNN &model, float temperature, GlobalData &g) {
-  Batch &batch = g.batch;
+static Node *searchNextMove(Node *root, float temperature, GlobalData &g) {
+  auto &requests = g.requests;
 
   if (isTerminal(root->position)) {
     return nullptr;
   }
 
+  // Split the move's evaluation budget into several waves so the game keeps
+  // running its descents for wave k+1 (through virtual means) while wave k is
+  // still on the GPU; the central predictor still aggregates all games into
+  // large forward passes, so per-game waves are just request groups.
+  const size_t waveQuota = std::max<size_t>(
+      1, static_cast<size_t>(g.simulations) / MAX_IN_FLIGHT_WAVES);
+
   int evaluations = 0;
-  while (evaluations < SIMULATIONS) {
-    g.currBatchNum += 1;
+  int virtualDescents = 0;
+  std::deque<size_t> waveSizes;
 
-    getBatch(root, g, std::min<int>(BATCH_SIZE, SIMULATIONS - evaluations));
-    if (batch.nodes.empty()) {
-      break;
-    }
-
-    torch::Tensor batchedInput;
-    if (g.device == torch::kCPU) {
-      batchedInput = torch::zeros({static_cast<long>(batch.nnInputs.size()),
-                                   INPUT_PLANES, 8, 8})
-                         .to(g.device);
-      for (size_t j = 0; j < batch.nnInputs.size(); j++) {
-        batchedInput[j] = batch.nnInputs[j].to(g.device);
+  while (evaluations < g.simulations) {
+    if (virtualDescents >= MAX_VIRTUAL_DESCENTS && !waveSizes.empty()) {
+      // Stale-value descent window exhausted: attach the oldest wave before
+      // letting the search continue under real values.
+      consumeWave(root, g, waveSizes.front());
+      waveSizes.pop_front();
+      if (waveSizes.empty()) {
+        virtualDescents = 0;
       }
-    } else {
-#ifdef HAS_CUDA
-      batchedInput = createStateFast(batch.nodes, g.device);
-#endif
+      continue;
     }
 
-    evaluations += static_cast<int>(batch.nodes.size());
+    g.currBatchNum += 1;
+    const size_t remaining = static_cast<size_t>(g.simulations - evaluations);
+    const size_t waveCap =
+        std::min({g.predictor->maxBatchTarget(), waveQuota, remaining});
 
-    Eval outputs = model->forward(batchedInput);
-    putBatch(root, outputs, g);
+    const size_t before = requests.size();
+    const int descents = collect(root, g, static_cast<int>(waveCap));
+    const size_t n = requests.size() - before;
+    if (n == 0) {
+      if (waveSizes.empty()) {
+        break;  // frontier fully evaluated: macro-tree complete
+      }
+      // No new leaf was reachable: every path is walled by nodes whose eval
+      // is still in flight (e.g. the very first wave is just the root).
+      // Attach the oldest wave so descents can pass through it, then retry.
+      consumeWave(root, g, waveSizes.front());
+      waveSizes.pop_front();
+      if (waveSizes.empty()) {
+        virtualDescents = 0;
+      }
+      continue;
+    }
+    evaluations += static_cast<int>(n);
+    if (!waveSizes.empty()) {
+      // This collect ran while at least one earlier wave was still in flight:
+      // its descents used virtual values, count them against the budget.
+      virtualDescents += descents;
+    }
+    waveSizes.push_back(n);
+
+    while (waveSizes.size() >= static_cast<size_t>(MAX_IN_FLIGHT_WAVES) ||
+           virtualDescents >= MAX_VIRTUAL_DESCENTS) {
+      consumeWave(root, g, waveSizes.front());
+      waveSizes.pop_front();
+      if (waveSizes.empty()) {
+        virtualDescents = 0;
+      }
+    }
+  }
+
+  // Drain every wave still in flight before returning: the caller prunes and
+  // deletes tree nodes right after the move completes, so no request may
+  // still reference a node.
+  while (!waveSizes.empty()) {
+    consumeWave(root, g, waveSizes.front());
+    waveSizes.pop_front();
   }
 
   return selectMove(root, temperature);
+}
+
+Node *getNextMove(Node *root, float temperature, GlobalData &g) {
+  try {
+    return searchNextMove(root, temperature, g);
+  } catch (...) {
+    // The predictor borrows node pointers; let all submitted requests finish
+    // before the caller can destroy the tree during unwinding.
+    for (const auto &request : g.requests) {
+      if (request->future.valid()) request->future.wait();
+      request->node->pendingEval = false;
+    }
+    g.requests.clear();
+    throw;
+  }
 }

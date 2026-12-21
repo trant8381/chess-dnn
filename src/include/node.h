@@ -1,8 +1,8 @@
 #pragma once
 
+#include "move_gen.h"
 #include <cmath>
 #include <set>
-#include "move_gen.h"
 
 // one node in the mcts game tree.
 struct Node {
@@ -21,27 +21,32 @@ struct Node {
   bool root = false;
 
   float valueEval = INFINITY;
-  float policyEval;
+  float policyEval = 0;
+  bool pendingEval = false;
 
-  Node(Node *_parent, const std::set<Node *> _children,
-       const Midnight::Position _position) {
-    parent = _parent;
-    children = _children;
-    position = _position;
-    root = true;
-  }
+  Node(Node *parent, const std::set<Node *> &children,
+       const Midnight::Position &position)
+      : parent(parent), children(children), position(position), root(true) {}
 
-  Node(Node *_parent, const std::set<Node *> _children,
-       const Midnight::Position _position, float _policy) {
-    parent = _parent;
-    children = _children;
-    position = _position;
-    policyEval = _policy;
-  }
+  Node(Node *parent, const std::set<Node *> &children,
+       const Midnight::Position &position, float policy)
+      : parent(parent), children(children), position(position), policyEval(policy) {}
 
   void reinitializeBatch() {
     batch_totalValue = totalValue;
     batch_visitCount = visitCount;
+  }
+
+  void pruneExcept(Node *selected) {
+    for (auto it = children.begin(); it != children.end();) {
+      if (*it == selected) {
+        ++it;
+      } else {
+        Node *discarded = *it;
+        it = children.erase(it);
+        delete discarded;
+      }
+    }
   }
 
   ~Node() {

@@ -1,10 +1,11 @@
-#include "dnn.h"
 #include "mcts.h"
 #include "move_gen.h"
+#include "predictor.h"
 #include <algorithm>
 #include <cctype>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <torch/cuda.h>
 #include <torch/torch.h>
@@ -77,7 +78,9 @@ static Node *advance(Node *root, const Midnight::Move &move) {
       return child;
     }
   }
-  return new Node(root, {}, next);
+  auto child = std::make_unique<Node>(root, std::set<Node *>{}, next);
+  root->children.insert(child.get());
+  return child.release();
 }
 
 // The move that leads from `from` to its child `to`.
@@ -96,15 +99,16 @@ static void announceResult(Node *root, Midnight::Color human) {
   const float value = terminalValue(root->position); // side to move's view
   if (value < 0.0f) {
     const bool humanMated = root->position.turn() == human;
-    std::cout << "Checkmate. "
-              << (humanMated ? "The engine wins." : "You win.") << std::endl;
+    std::cout << "Checkmate. " << (humanMated ? "The engine wins." : "You win.")
+              << std::endl;
   } else {
     std::cout << "Draw." << std::endl;
   }
 }
 
 static std::string trim(std::string text) {
-  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+  while (!text.empty() &&
+         std::isspace(static_cast<unsigned char>(text.back()))) {
     text.pop_back();
   }
   size_t start = 0;
@@ -132,14 +136,13 @@ int main(int argc, char **argv) {
       device = torch::Device(torch::kCUDA, 0);
     }
 
-    DNN model;
-    torch::load(model, path, device);
-    model->to(device);
-    model->eval(); // batch norm / dropout must run in inference mode
-    torch::NoGradGuard no_grad;
+    Predictor predictor(device);
+    predictor.loadCheckpoint(path);
 
-    GlobalData g = GlobalData(device);
-    Node *root = new Node(nullptr, {}, Midnight::Position(Midnight::START_FEN));
+    GlobalData g = GlobalData(device, &predictor);
+    auto tree = std::make_unique<Node>(nullptr, std::set<Node *>{},
+                                       Midnight::Position(Midnight::START_FEN));
+    Node *root = tree.get();
 
     while (true) {
       std::cout << root->position << std::endl;
@@ -184,12 +187,14 @@ int main(int argc, char **argv) {
           }
         }
 
-        root = advance(root, moves[static_cast<size_t>(index)]);
+        Node *selected = advance(root, moves[static_cast<size_t>(index)]);
+        root->pruneExcept(selected);
+        root = selected;
       } else {
         std::cout << "Engine is thinking..." << std::endl;
 
         // Temperature 0: play the most visited move.
-        Node *selected = getNextMove(root, model, 0.0f, g);
+        Node *selected = getNextMove(root, 0.0f, g);
         if (selected == nullptr) {
           std::cout << "The engine has no move." << std::endl;
           break;
@@ -205,6 +210,7 @@ int main(int argc, char **argv) {
         }
         std::cout << std::endl;
 
+        root->pruneExcept(selected);
         root = selected;
       }
     }

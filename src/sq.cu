@@ -9,10 +9,10 @@ __global__ void sq_kernel(int n, uint64_t *input) {
   }
 }
 
-void sq(int N, uint64_t *input) {
+void sq(int N, uint64_t *input, cudaStream_t stream) {
   int blockSize = 64;
   int numBlocks = (N + blockSize - 1) / blockSize;
 
-  sq_kernel<<<numBlocks, blockSize>>>(N, input);
+  sq_kernel<<<numBlocks, blockSize, 0, stream>>>(N, input);
   handleCUDAErrors();
 }

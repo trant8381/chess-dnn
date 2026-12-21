@@ -1,13 +1,20 @@
 #pragma once
 
 #include "constants.h"
-#include "mcts.h"
-#include "move_gen.h"
-#include <ATen/core/TensorBody.h>
+#include "node.h"
 #include <torch/torch.h>
 
 using namespace Midnight;
 
-std::array<Position, HISTORY_BOARDS> constructHistory(Node *node);
+using History = std::array<Position, HISTORY_BOARDS>;
+
+struct StateFeatures {
+  std::array<uint64_t, HISTORY_BOARDS * 14> bitboards;
+  std::array<float, 7> scalars;
+};
+
+History constructHistory(Node *node);
+StateFeatures encodeFeatures(const Node *node);
+torch::Tensor createState(const Node *node, const torch::Device &device);
 torch::Tensor createState(const std::array<Position, HISTORY_BOARDS> &boards,
                           const torch::Device &device);
