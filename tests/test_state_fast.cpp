@@ -2,6 +2,8 @@
 // inputs to the CPU createState encoder for the same nodes.
 #include "test_util.h"
 #include "create_state_fast.h"
+#include "expand_state.cuh"
+#include <algorithm>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
@@ -83,8 +85,32 @@ int main() {
     const torch::Device device(torch::kCUDA, i);
     checkBatch(device); // GPU 1 must work even while GPU 0 is current.
     REQUIRE_EQ(c10::cuda::current_device(), 0);
-    const c10::cuda::CUDAStreamGuard stream(c10::cuda::getStreamFromPool(false, i));
+    const auto compute = c10::cuda::getStreamFromPool(false, i);
+    const c10::cuda::CUDAStreamGuard stream(compute);
     checkBatch(device);
+
+    // The pipeline's fused expansion has the same exact contract as the
+    // serial CUDA encoder, including repetitions and all scalar planes.
+    constexpr long binaryPlanes = HISTORY_BOARDS * 14;
+    constexpr long scalarPlanes = INPUT_PLANES - binaryPlanes;
+    const long n = big.size();
+    const auto pinned = torch::TensorOptions().pinned_memory(true);
+    auto bits = torch::empty({n, binaryPlanes}, pinned.dtype(torch::kUInt64));
+    auto scalars = torch::empty({n, scalarPlanes}, pinned.dtype(torch::kFloat32));
+    for (long row = 0; row < n; ++row) {
+      const auto features = encodeFeatures(big[row]);
+      std::copy(features.bitboards.begin(), features.bitboards.end(),
+                bits.data_ptr<uint64_t>() + row * binaryPlanes);
+      std::copy(features.scalars.begin(), features.scalars.end(),
+                scalars.data_ptr<float>() + row * scalarPlanes);
+    }
+    const auto deviceBits = bits.to(device, /*non_blocking=*/true);
+    const auto deviceScalars = scalars.to(device, /*non_blocking=*/true);
+    auto output = torch::empty_like(cpuB, cpuB.options().device(device));
+    expandStateBatch(n, deviceBits.data_ptr<uint64_t>(),
+                     deviceScalars.data_ptr<float>(), output.data_ptr<float>(),
+                     compute.stream());
+    REQUIRE(output.to(torch::kCPU).equal(cpuB));
   }
 
   for (Node *n : nodes) delete n;

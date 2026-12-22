@@ -2,15 +2,65 @@
 // direct forward on the same weights, weight publishing, thread contention
 // and stop() drain semantics. Runs on CPU and GPU (argv: cpu / gpu).
 #include "test_util.h"
+#include <deque>
 #include <filesystem>
 #include <future>
 #include <mutex>
 #include <thread>
 
+// A repeatable throughput probe: feed identical nodes, keep a bounded
+// backlog, and exclude GPU/context warmup from the measured interval.
+static int benchmark(const torch::Device &device, size_t positions,
+                     size_t depth) {
+  if (!positions || !depth)
+    return 1;
+  using Clock = std::chrono::steady_clock;
+  torch::manual_seed(0);
+  std::unique_ptr<Node> even(testutil::makeNode(Midnight::START_FEN));
+  std::unique_ptr<Node> odd(
+      testutil::makeNode("r3k2r/8/8/8/8/8/8/R3K2R b Kq - 9 12"));
+  Predictor predictor(device);
+  auto run = [&](size_t count) {
+    std::deque<std::shared_ptr<Request>> requests;
+    for (size_t i = 0; i < count; ++i) {
+      requests.push_back(predictor.enqueue(i % 2 ? odd.get() : even.get()));
+      if (requests.size() >= depth) {
+        requests.front()->future.get();
+        requests.pop_front();
+      }
+    }
+    for (const auto &request : requests)
+      request->future.get();
+  };
+  run(4096);
+  const auto begin = predictor.stats();
+  const auto start = Clock::now();
+  run(positions);
+  const double seconds =
+      std::chrono::duration<double>(Clock::now() - start).count();
+  const auto end = predictor.stats();
+  const auto h2d = end.h2dUs - begin.h2dUs;
+  const auto overlap = end.overlapUs - begin.overlapUs;
+  printf("benchmark mode=%s positions=%zu backlog=%zu batches=%lu seconds=%.3f "
+         "pos_per_s=%.1f h2d_ms=%.2f compute_ms=%.2f d2h_ms=%.2f "
+         "overlap_ms=%.2f overlap_pct=%.1f\n",
+         end.pipelined ? "pipeline" : "serial", positions, depth,
+         static_cast<unsigned long>(end.forwards - begin.forwards), seconds,
+         positions / seconds, h2d / 1000.0,
+         (end.computeUs - begin.computeUs) / 1000.0,
+         (end.d2hUs - begin.d2hUs) / 1000.0, overlap / 1000.0,
+         h2d ? 100.0 * overlap / h2d : 0.0);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   torch::Device dev = testutil::pickDevice(argc, argv);
-  if (dev.is_cuda() && !torch::cuda::is_available()) return 77;
+  if (dev.is_cuda() && !torch::cuda::is_available())
+    return 77;
   printf("device: %s\n", dev.str().c_str());
+  if (argc == 5 && std::string_view(argv[2]) == "--bench") {
+    return benchmark(dev, std::stoull(argv[3]), std::stoull(argv[4]));
+  }
 
   const std::string fens[] = {
       START_FEN,
@@ -20,7 +70,8 @@ int main(int argc, char **argv) {
       "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 6 4",
   };
   std::vector<Node *> nodes;
-  for (const std::string &f : fens) nodes.push_back(testutil::makeChain(f, 4));
+  for (const std::string &f : fens)
+    nodes.push_back(testutil::makeChain(f, 4));
   const size_t nNodes = nodes.size();
 
   // Reference: CPU clone with the same weights (eval mode is deterministic).
@@ -38,10 +89,12 @@ int main(int argc, char **argv) {
 
   // 1) single-wave round trip: every request resolves to a CPU Eval
   std::vector<std::shared_ptr<Request>> reqs;
-  for (Node *n : nodes) reqs.push_back(predictor.enqueue(n));
+  for (Node *n : nodes)
+    reqs.push_back(predictor.enqueue(n));
   REQUIRE(predictor.pendingRequestCount() <= nNodes);
   std::vector<Eval> evals;
-  for (auto &r : reqs) evals.push_back(r->future.get());
+  for (auto &r : reqs)
+    evals.push_back(r->future.get());
   REQUIRE_EQ(evals.size(), nNodes);
   for (size_t i = 0; i < evals.size(); i++) {
     REQUIRE(evals[i].value.device() == torch::kCPU);
@@ -55,12 +108,11 @@ int main(int argc, char **argv) {
   // 2) queue results match a direct forward on the same weights
   for (size_t i = 0; i < evals.size(); i++) {
     Eval ref = refEval(nodes[i]);
-    torch::Tensor pr =
-        ref.policy.to(torch::kCPU).reshape({-1}).contiguous();
+    torch::Tensor pr = ref.policy.to(torch::kCPU).reshape({-1}).contiguous();
     torch::Tensor pg = evals[i].policy.reshape({-1});
     REQUIRE(pr.sizes() == pg.sizes());
-    REQUIRE(std::fabs(evals[i].value.item<float>() -
-                    ref.value.item<float>()) < 5e-3);
+    REQUIRE(std::fabs(evals[i].value.item<float>() - ref.value.item<float>()) <
+            5e-3);
     REQUIRE(pr.allclose(pg, 1e-2, 1e-3));
   }
 
@@ -72,7 +124,8 @@ int main(int argc, char **argv) {
     DNN other;
     {
       torch::NoGradGuard guard;
-      for (auto &param : other->parameters()) param.zero_();
+      for (auto &param : other->parameters())
+        param.zero_();
     }
     p2.publishWeights(other);
     Eval after = p2.enqueue(n)->future.get();
@@ -80,9 +133,12 @@ int main(int argc, char **argv) {
     REQUIRE_EQ(after.value.item<float>(), 0.0f);
     REQUIRE_EQ(after.policy.abs().sum().item<float>(), 0.0f);
 
-    const auto checkpoint = std::filesystem::temp_directory_path() /
-        ("chess-dnn-predictor-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()) + ".pt");
+    const auto checkpoint =
+        std::filesystem::temp_directory_path() /
+        ("chess-dnn-predictor-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()) +
+         ".pt");
     torch::save(refModel, checkpoint.string());
     p2.loadCheckpoint(checkpoint.string());
     std::filesystem::remove(checkpoint);
@@ -104,7 +160,8 @@ int main(int argc, char **argv) {
         }
       });
     }
-    for (auto &th : threads) th.join();
+    for (auto &th : threads)
+      th.join();
     REQUIRE_EQ(reqs2.size(), 8UL * nNodes);
     for (auto &r : reqs2) {
       Eval e = r->future.get();
@@ -137,7 +194,14 @@ int main(int argc, char **argv) {
     REQUIRE(rejected);
   }
 
-  for (Node *n : nodes) delete testutil::chainTop(n);
+  const auto stats = predictor.stats();
+  if (stats.pipelined) {
+    REQUIRE(stats.maxBatch <= predictor.maxBatchTarget());
+    REQUIRE(stats.h2dUs > 0);
+    REQUIRE(stats.computeUs > 0);
+  }
+  for (Node *n : nodes)
+    delete testutil::chainTop(n);
   printf("test_predictor OK\n");
   return 0;
 }

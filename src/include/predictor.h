@@ -2,11 +2,10 @@
 
 #include "dnn.h"
 #include "node.h"
+#include "queue.h"
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -14,7 +13,7 @@
 #include <thread>
 #include <torch/torch.h>
 
-// Adaptive batching bounds. The predictor starts at PREDICTOR_INITIAL_BATCH
+// Serial reference defaults. It starts at PREDICTOR_INITIAL_BATCH
 // and grows the target immediately whenever the queue fills to the cap
 // quickly (saturated demand): no windows, no probing. It reverts to the last
 // good size once filling the queue starts taking significantly longer.
@@ -32,6 +31,7 @@ struct Request {
   Node *node;
   std::promise<Eval> promise;
   std::future<Eval> future;
+  std::chrono::steady_clock::time_point enqueuedAt{};  // opt-in timeline
 
   explicit Request(Node *_node) : node(_node), future(promise.get_future()) {}
 };
@@ -43,11 +43,16 @@ struct PredictorStatsSnapshot {
   uint64_t positions = 0; // positions evaluated in those forwards
   uint64_t minBatch = 0;  // 0 until the first forward
   uint64_t maxBatch = 0;
-  uint64_t targetBatch = 0; // adaptive max-batch target in force
+  uint64_t targetBatch = 0; // active batch cap
   uint64_t settleUs = 0;    // cumulative queue settle/wait time
   uint64_t encodeUs = 0;    // cumulative state-encode time
   uint64_t inferUs = 0;     // cumulative forward + D2H copy time
   uint64_t pending = 0;     // requests currently queued (live queue depth)
+  uint64_t h2dUs = 0;
+  uint64_t computeUs = 0;  // CUDA unpack + model forward
+  uint64_t d2hUs = 0;
+  uint64_t overlapUs = 0;  // batch N+1 H2D overlapping batch N compute
+  bool pipelined = false;
 };
 
 class Predictor {
@@ -63,8 +68,7 @@ public:
 
   DNN &model();
   const torch::Device &device() const { return device_; }
-  // Current adaptive max-batch target; collect() caps a per-epoch request
-  // wave with this so one epoch maps to roughly one predictor forward.
+  // MCTS also caps its per-game request wave at this per-GPU batch size.
   size_t maxBatchTarget() const {
     return targetBatch_.load(std::memory_order_relaxed);
   }
@@ -74,16 +78,20 @@ public:
 
 private:
   void run();
+  void runSerial();
+  void runPipelined();
+  void applyWeights();
+  void recordBatch(size_t count);
 
   const torch::Device device_;
+  const bool pipelined_;
+  const std::string timelinePath_;
+  const size_t fixedBatch_;  // zero keeps the serial reference adaptive
   DNN model_;
   DNN stagedModel_;
   bool weightsStaged_ = false;
 
-  mutable std::mutex queueMutex_;
-  std::condition_variable queueCv_;
-  std::deque<std::shared_ptr<Request>> queue_;
-  bool stop_ = false;
+  Queue<std::shared_ptr<Request>> queue_;
 
   std::mutex weightsMutex_;
   std::thread thread_;
@@ -96,5 +104,8 @@ private:
   std::atomic<uint64_t> settleUs_{0};
   std::atomic<uint64_t> encodeUs_{0};
   std::atomic<uint64_t> inferUs_{0};
-  std::atomic<uint64_t> pending_{0};  // live queue depth (enqueue - drained)
+  std::atomic<uint64_t> h2dUs_{0};
+  std::atomic<uint64_t> computeUs_{0};
+  std::atomic<uint64_t> d2hUs_{0};
+  std::atomic<uint64_t> overlapUs_{0};
 };

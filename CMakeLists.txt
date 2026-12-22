@@ -123,6 +123,13 @@ else()
 endif()
 
 if (BUILD_TESTING)
+  find_package(Threads REQUIRED)
+  add_executable(test_queue ${TESTS_DIR}/test_queue.cpp)
+  target_include_directories(test_queue PRIVATE ${SRC}/include)
+  target_link_libraries(test_queue PRIVATE Threads::Threads)
+  add_test(NAME queue COMMAND test_queue)
+  set_tests_properties(queue PROPERTIES TIMEOUT 10)
+
   add_chess_test(test_blind_encoder ${TESTS_DIR}/test_blind_encoder.cpp
       ${SRC}/create_state.cpp)
   add_chess_test(test_blind_predictor ${TESTS_DIR}/test_blind_predictor.cpp
@@ -153,8 +160,13 @@ if (BUILD_TESTING)
   if (TARGET test_state_fast)
     add_test(NAME state_fast COMMAND test_state_fast)
     add_test(NAME predictor_gpu COMMAND test_predictor gpu)
+    add_test(NAME predictor_gpu_serial COMMAND test_predictor gpu)
     add_test(NAME mcts_gpu COMMAND test_mcts gpu)
-    set_tests_properties(state_fast predictor_gpu mcts_gpu PROPERTIES
+    set_tests_properties(predictor_gpu PROPERTIES
+        ENVIRONMENT "PREDICTOR_PIPELINE=1;PREDICTOR_BATCH_SIZE=4;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
+    set_tests_properties(predictor_gpu_serial PROPERTIES
+        ENVIRONMENT "PREDICTOR_PIPELINE=0;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
+    set_tests_properties(state_fast predictor_gpu predictor_gpu_serial mcts_gpu PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
 endif()

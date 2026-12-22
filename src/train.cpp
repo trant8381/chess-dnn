@@ -130,7 +130,8 @@ static void reportPredictorStats(
             ? static_cast<double>(ps.settleUs + ps.encodeUs + ps.inferUs) /
                   (1000.0 * static_cast<double>(forwards))
             : 0.0;
-    out << "# predictor[" << i << "] forwards=" << forwards
+    out << "# predictor[" << i << "] mode=" << (ps.pipelined ? "pipeline" : "serial")
+        << " forwards=" << forwards
         << " positions=" << positions << " avg_batch=" << avgBatch
         << " min_batch=" << (forwards ? ps.minBatch : 0)
         << " max_batch=" << ps.maxBatch
@@ -147,7 +148,16 @@ static void reportPredictorStats(
         << (forwards ? ps.inferUs / (1000.0 * static_cast<double>(forwards))
                      : 0.0)
         << ") pos_per_s="
-        << (elapsed > 0.0 ? positions / elapsed : 0.0) << '\n';
+        << (elapsed > 0.0 ? positions / elapsed : 0.0);
+    if (ps.pipelined) {
+      out << " h2d_ms=" << ps.h2dUs / 1000.0
+          << " compute_ms=" << ps.computeUs / 1000.0
+          << " d2h_ms=" << ps.d2hUs / 1000.0
+          << " copy_compute_overlap_ms=" << ps.overlapUs / 1000.0
+          << " h2d_overlap_pct="
+          << (ps.h2dUs ? 100.0 * ps.overlapUs / ps.h2dUs : 0.0);
+    }
+    out << '\n';
   }
 }
 

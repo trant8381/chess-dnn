@@ -2,5 +2,4 @@
 .vscode
 external
 build
-.cache
-.serena
+setup.sh

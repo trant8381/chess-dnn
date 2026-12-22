@@ -40,7 +40,63 @@ Examples:
                   [--lr 1e-3]
 
 Model-size/structural parameters stay compile-time in `src/include/constants.h`.
-The predictor also self-corrects its max batch size while running (adaptive
-batching, see the `PREDICTOR_*` constants in `src/include/predictor.h`); watch it via
-`PREDICTOR_VERBOSE=1` (per-wave lines) and `target_batch=` in the `# predictor`
-summary line.
+
+## CUDA pipeline and profiling
+
+Each GPU has one predictor and a shared FIFO. CUDA defaults to a 128-position
+batch cap and flushes partial batches after a short wait (up to 500 μs idle,
+200 μs with a batch in flight). A staging thread packs and uploads into two
+pinned slots, independently of the inference thread's forward dispatch. MCTS
+continues to use asynchronous request
+futures. Set `PREDICTOR_BATCH_SIZE=256` to try another cap (1–1024), or
+`PREDICTOR_PIPELINE=0` to use the serial path. The serial path defaults to the
+original adaptive cap unless `PREDICTOR_BATCH_SIZE` is set.
+
+Compare both paths with the same cap and backlog using the fixed-work benchmark:
+
+```bash
+for mode in 0 1; do
+  OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PREDICTOR_PIPELINE=$mode \
+    PREDICTOR_BATCH_SIZE=128 ./build/test_predictor gpu --bench 200000 512
+done
+```
+
+For end-to-end self-play, run `tests/run_gpu_probe.sh` with a separate
+`PROBE_OUT` directory for each mode. Hold `PROBE_GAMES`, `PROBE_SIMULATIONS`,
+`PROBE_MIN_SAMPLES`, `PROBE_TRAIN_BATCH`, the parallel game count, and the Torch
+thread settings constant. The probe reports GPU SM utilization and process CPU
+utilization (100% = one logical core). `training.log` reports positions/s and
+CUDA-event measurements for H2D, unpack/forward, D2H, and H2D time overlapping
+the previous batch's compute. `PREDICTOR_VERBOSE=1` enables per-batch timing.
+CUDA stage totals can overlap and should not be added to estimate wall time.
+If the host image adds a different Python Torch to `LD_LIBRARY_PATH`, put this
+build's `external/libtorch/lib` first before running CTest or the probes.
+
+### Attribute GPU idle time to request flow
+
+Use the CUDA pipeline, an isolated working directory for the training outputs,
+and a complete short trace. Do **not** pass `--delay` to Nsight: the analysis
+uses startup and shutdown marker kernels to align the GPU trace with the host
+clock. Use `--skip-seconds` when analyzing to discard startup instead.
+
+```bash
+repo=$PWD
+work=$(mktemp -d)
+cd "$work"
+export LD_LIBRARY_PATH="$repo/external/libtorch/lib:${LD_LIBRARY_PATH:-}"
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PREDICTOR_PIPELINE=1 \
+  PREDICTOR_BATCH_SIZE=128 PREDICTOR_TIMELINE="$work/waits" \
+  nsys profile --trace=cuda --sample=none --cpuctxsw=none \
+    --export=sqlite -o "$work/selfplay" "$repo/build/train" \
+    --total-games 32 --par-games 32 --simulations 24 --min-samples 32 --train-batch 64
+python3 "$repo/tests/analyze_predictor_waits.py" "$work/selfplay.sqlite" \
+  "$work/waits.cuda0" --skip-seconds 2
+```
+
+Repeat the capture with `"$repo/build/test_predictor" gpu --bench 160000 512`
+in place of `train` to measure the same predictor under a fixed backlog.
+The report partitions wall time into starvation, queued/staged/dispatched
+work while the GPU is idle, and active GPU time with or without backlog. It
+also reports request stage percentiles and the cross-clock alignment bounds.
+Only use the opt-in CSV tracing for short profiling runs: it retains events
+until shutdown.
