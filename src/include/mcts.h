@@ -1,5 +1,6 @@
 #pragma once
 
+#include "create_state.h"
 #include "move_gen.h"
 #include "node.h"
 #include "predictor.h"
@@ -23,7 +24,7 @@ struct GlobalData {
 
 static constexpr bool POLICY_IS_LOGITS = true;
 struct Sample {
-  torch::Tensor input;
+  StateFeatures input;
   std::vector<std::pair<int, float>> policy;
   float value = 0.0f;
 };

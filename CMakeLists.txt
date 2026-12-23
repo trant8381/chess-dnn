@@ -55,9 +55,11 @@ if (CMAKE_CUDA_COMPILER_LOADED AND (CAFFE2_USE_CUDA OR TARGET torch_cuda))
   file(GLOB CUDA_SRC
      "${CUDA_SOURCES}/*.cu"
      "${SRC}/create_state_fast.cpp"
+     "${SRC}/predictor_cuda.cpp"
   )
   add_library(cuda_uint64 STATIC ${CUDA_SRC})
   target_compile_features(cuda_uint64 PUBLIC cxx_std_20)
+  target_compile_options(cuda_uint64 PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Werror>")
   target_include_directories(cuda_uint64 PUBLIC ${CUDA_SOURCES}/include)
   target_link_libraries(cuda_uint64 PUBLIC
       ${TORCH_LIBRARIES} CUDA::cudart
@@ -161,12 +163,15 @@ if (BUILD_TESTING)
     add_test(NAME state_fast COMMAND test_state_fast)
     add_test(NAME predictor_gpu COMMAND test_predictor gpu)
     add_test(NAME predictor_gpu_serial COMMAND test_predictor gpu)
+    add_test(NAME predictor_gpu_graph COMMAND test_predictor gpu)
     add_test(NAME mcts_gpu COMMAND test_mcts gpu)
     set_tests_properties(predictor_gpu PROPERTIES
         ENVIRONMENT "PREDICTOR_PIPELINE=1;PREDICTOR_BATCH_SIZE=4;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
     set_tests_properties(predictor_gpu_serial PROPERTIES
         ENVIRONMENT "PREDICTOR_PIPELINE=0;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
-    set_tests_properties(state_fast predictor_gpu predictor_gpu_serial mcts_gpu PROPERTIES
+    set_tests_properties(predictor_gpu_graph PROPERTIES
+        ENVIRONMENT "PREDICTOR_PIPELINE=1;PREDICTOR_BATCH_SIZE=4;PREDICTOR_CUDA_GRAPH=1;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
+    set_tests_properties(state_fast predictor_gpu predictor_gpu_serial predictor_gpu_graph mcts_gpu PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
 endif()

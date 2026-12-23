@@ -439,7 +439,7 @@ static Node *selectMove(Node *root, float temperature) {
 Sample makeSample(Node *root) {
   Sample sample;
   sample.value = 0.0f;
-  sample.input = createState(root, torch::kCPU);
+  sample.input = encodeFeatures(root);
 
   uint32_t total = 0;
   for (Node *child : root->children) {

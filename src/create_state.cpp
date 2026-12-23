@@ -46,7 +46,7 @@ StateFeatures encodeFeatures(const Node *node) {
   return features;
 }
 
-static torch::Tensor expandFeatures(const StateFeatures &features,
+torch::Tensor expandFeatures(const StateFeatures &features,
                                     const torch::Device &device) {
   auto state = torch::empty({INPUT_PLANES, 8, 8},
                             torch::TensorOptions().dtype(torch::kFloat32));

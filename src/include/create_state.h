@@ -15,6 +15,8 @@ struct StateFeatures {
 
 History constructHistory(Node *node);
 StateFeatures encodeFeatures(const Node *node);
+torch::Tensor expandFeatures(const StateFeatures &features,
+                             const torch::Device &device);
 torch::Tensor createState(const Node *node, const torch::Device &device);
 torch::Tensor createState(const std::array<Position, HISTORY_BOARDS> &boards,
                           const torch::Device &device);

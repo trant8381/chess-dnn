@@ -41,15 +41,21 @@ static int benchmark(const torch::Device &device, size_t positions,
   const auto end = predictor.stats();
   const auto h2d = end.h2dUs - begin.h2dUs;
   const auto overlap = end.overlapUs - begin.overlapUs;
-  printf("benchmark mode=%s positions=%zu backlog=%zu batches=%lu seconds=%.3f "
-         "pos_per_s=%.1f h2d_ms=%.2f compute_ms=%.2f d2h_ms=%.2f "
-         "overlap_ms=%.2f overlap_pct=%.1f\n",
-         end.pipelined ? "pipeline" : "serial", positions, depth,
-         static_cast<unsigned long>(end.forwards - begin.forwards), seconds,
-         positions / seconds, h2d / 1000.0,
-         (end.computeUs - begin.computeUs) / 1000.0,
-         (end.d2hUs - begin.d2hUs) / 1000.0, overlap / 1000.0,
-         h2d ? 100.0 * overlap / h2d : 0.0);
+  printf(
+      "benchmark mode=%s positions=%zu backlog=%zu batches=%lu seconds=%.3f "
+      "pos_per_s=%.1f h2d_ms=%.2f compute_ms=%.2f d2h_ms=%.2f "
+      "overlap_ms=%.2f overlap_pct=%.1f dispatch_ms=%.2f detach_ms=%.2f "
+      "deliver_ms=%.2f graph_batches=%llu\n",
+      end.pipelined ? "pipeline" : "serial", positions, depth,
+      static_cast<unsigned long>(end.forwards - begin.forwards), seconds,
+      positions / seconds, h2d / 1000.0,
+      (end.computeUs - begin.computeUs) / 1000.0,
+      (end.d2hUs - begin.d2hUs) / 1000.0, overlap / 1000.0,
+      h2d ? 100.0 * overlap / h2d : 0.0,
+      (end.dispatchUs - begin.dispatchUs) / 1000.0,
+      (end.detachUs - begin.detachUs) / 1000.0,
+      (end.deliverUs - begin.deliverUs) / 1000.0,
+      static_cast<unsigned long long>(end.graphForwards - begin.graphForwards));
   return 0;
 }
 
@@ -121,6 +127,8 @@ int main(int argc, char **argv) {
     Predictor p2(dev);
     Node *n = nodes[0];
     Eval before = p2.enqueue(n)->future.get();
+    const auto oldValue = before.value.clone();
+    const auto oldPolicy = before.policy.clone();
     DNN other;
     {
       torch::NoGradGuard guard;
@@ -144,6 +152,10 @@ int main(int argc, char **argv) {
     std::filesystem::remove(checkpoint);
     const auto loaded = p2.enqueue(n)->future.get();
     REQUIRE(loaded.policy.allclose(evals[0].policy, 1e-2, 1e-3));
+    // The first batch survives both slot reuse and later model updates.
+    REQUIRE(before.value.equal(oldValue));
+    REQUIRE(before.policy.equal(oldPolicy));
+    REQUIRE_EQ(after.policy.abs().sum().item<float>(), 0.0f);
   }
 
   // 4) many threads racing enqueue: all futures resolve, all values finite
@@ -192,6 +204,41 @@ int main(int argc, char **argv) {
       rejected = true;
     }
     REQUIRE(rejected);
+  }
+
+  // Replays must see updates to the existing model's parameter storage.
+  const char *graphSetting = std::getenv("PREDICTOR_CUDA_GRAPH");
+  if (predictor.stats().pipelined && graphSetting &&
+      std::string_view(graphSetting) == "1" &&
+      predictor.maxBatchTarget() <= 16) {
+    auto fullWaves = [&] {
+      std::vector<std::shared_ptr<Request>> pending;
+      for (size_t i = 0; i < predictor.maxBatchTarget() * 12; ++i)
+        pending.push_back(predictor.enqueue(nodes[0]));
+      std::vector<Eval> results;
+      for (const auto &r : pending)
+        results.push_back(r->future.get());
+      return results;
+    };
+    const auto before = fullWaves();
+    const auto replayed = predictor.stats().graphForwards;
+    REQUIRE(replayed > 0);
+    for (const auto &result : before) {
+      REQUIRE(result.value.allclose(evals[0].value, 1e-2, 1e-3));
+      REQUIRE(result.policy.allclose(evals[0].policy, 1e-2, 1e-3));
+    }
+    DNN zeros;
+    {
+      torch::NoGradGuard guard;
+      for (auto &parameter : zeros->parameters())
+        parameter.zero_();
+    }
+    predictor.publishWeights(zeros);
+    for (const auto &result : fullWaves()) {
+      REQUIRE_EQ(result.value.item<float>(), 0.0f);
+      REQUIRE_EQ(result.policy.abs().sum().item<float>(), 0.0f);
+    }
+    REQUIRE(predictor.stats().graphForwards > replayed);
   }
 
   const auto stats = predictor.stats();

@@ -91,7 +91,9 @@ def analyze(args):
     host = lambda t: host_ref[0] + round((t - gpu_ref[0]) * clock_ratio)
     brackets = [r['host_after_ns'] - r['host_before_ns'] for r in host_anchors]
     stream = gpu_anchors[0][2]
-    expands = [a for a,b,s,n in kernels if s == stream and 'predictor_expand_state' in n]
+    # Nsight assigns replayed graph nodes internal stream IDs. The expansion
+    # still identifies each batch; the result copies remain on the host stream.
+    expands = [a for a,b,s,n in kernels if 'predictor_expand_state' in n]
     if len(expands) != len(batches):
         raise ValueError(f'Trace has {len(expands)} inference expansions for {len(batches)} logged batches')
     d2h = sorted((a,b) for a,b,s,k in copies if s == stream and k == 2)

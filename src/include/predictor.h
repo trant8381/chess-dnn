@@ -4,55 +4,46 @@
 #include "node.h"
 #include "queue.h"
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <torch/torch.h>
-
-// Serial reference defaults. It starts at PREDICTOR_INITIAL_BATCH
-// and grows the target immediately whenever the queue fills to the cap
-// quickly (saturated demand): no windows, no probing. It reverts to the last
-// good size once filling the queue starts taking significantly longer.
-// PREDICTOR_MAX_BATCH_CAP is a hard OOM guard only; it does not throttle
-// growth.
-static constexpr size_t PREDICTOR_INITIAL_BATCH = 64;
-static constexpr size_t PREDICTOR_MIN_BATCH = 16;        // never go below
-static constexpr size_t PREDICTOR_MAX_BATCH_CAP = 8192;  // hard OOM guard
-static constexpr double PREDICTOR_FAST_FILL_RATIO = 0.4; // <= 40% of the settle window counts as "filled fast"
-static constexpr double PREDICTOR_SLOW_FILL_RATIO = 0.6; // > 60% of the settle window counts as "slow to fill"
-static constexpr int PREDICTOR_REVERT_WAVES = 2;         // consecutive slow waves before reverting
-static constexpr double PREDICTOR_POS_COST_RATIO = 1.5;  // revert if per-position forward cost grows >1.5x the best seen
+#include <vector>
 
 struct Request {
-  Node *node;
+  explicit Request(Node *position)
+      : node(position), future(promise.get_future()) {}
+
+  Node *node; // Borrowed until the future is fulfilled.
   std::promise<Eval> promise;
   std::future<Eval> future;
-  std::chrono::steady_clock::time_point enqueuedAt{};  // opt-in timeline
-
-  explicit Request(Node *_node) : node(_node), future(promise.get_future()) {}
+  std::chrono::steady_clock::time_point enqueuedAt{};
 };
 
-// Snapshots of the predictor's running counters, mostly for performance
-// investigation: how many positions actually reach each forward pass.
 struct PredictorStatsSnapshot {
-  uint64_t forwards = 0;  // batch forwards started
-  uint64_t positions = 0; // positions evaluated in those forwards
-  uint64_t minBatch = 0;  // 0 until the first forward
+  uint64_t forwards = 0;
+  uint64_t positions = 0;
+  uint64_t minBatch = 0;
   uint64_t maxBatch = 0;
-  uint64_t targetBatch = 0; // active batch cap
-  uint64_t settleUs = 0;    // cumulative queue settle/wait time
-  uint64_t encodeUs = 0;    // cumulative state-encode time
-  uint64_t inferUs = 0;     // cumulative forward + D2H copy time
-  uint64_t pending = 0;     // requests currently queued (live queue depth)
+  uint64_t targetBatch = 0;
+  uint64_t settleUs = 0;
+  uint64_t encodeUs = 0;
+  uint64_t inferUs = 0;
+  uint64_t pending = 0;
   uint64_t h2dUs = 0;
-  uint64_t computeUs = 0;  // CUDA unpack + model forward
+  uint64_t computeUs = 0;
   uint64_t d2hUs = 0;
-  uint64_t overlapUs = 0;  // batch N+1 H2D overlapping batch N compute
+  uint64_t overlapUs = 0;
   bool pipelined = false;
+  uint64_t dispatchUs = 0; // CPU time issuing forward and output copying
+  uint64_t detachUs = 0;   // bulk CPU copy out of the reusable pinned slot
+  uint64_t deliverUs = 0;  // CPU time creating row views and resolving futures
+  uint64_t graphForwards = 0;
 };
 
 class Predictor {
@@ -61,51 +52,43 @@ public:
   ~Predictor();
 
   std::shared_ptr<Request> enqueue(Node *node);
-
   void publishWeights(const DNN &src);
-
   void loadCheckpoint(const std::string &path);
-
-  DNN &model();
+  DNN &model() {
+    return model_;
+  } // Offline inspection only; publish to change weights.
   const torch::Device &device() const { return device_; }
-  // MCTS also caps its per-game request wave at this per-GPU batch size.
-  size_t maxBatchTarget() const {
-    return targetBatch_.load(std::memory_order_relaxed);
-  }
-  size_t pendingRequestCount() const;
+  size_t maxBatchTarget() const { return batchSize_; }
+  size_t pendingRequestCount() const { return requests_.size(); }
   PredictorStatsSnapshot stats() const;
-  void stop();
+  void stop(); // Close submissions, drain every accepted request, then join on
+               // destruction.
 
 private:
+  using Clock = std::chrono::steady_clock;
+  using Wave = std::vector<std::shared_ptr<Request>>;
+
+  static void failWave(Wave &wave, const std::exception_ptr &error) noexcept;
   void run();
   void runSerial();
-  void runPipelined();
+  void runCuda();
   void applyWeights();
   void recordBatch(size_t count);
 
   const torch::Device device_;
   const bool pipelined_;
+  const size_t batchSize_;
   const std::string timelinePath_;
-  const size_t fixedBatch_;  // zero keeps the serial reference adaptive
+  Queue<std::shared_ptr<Request>> requests_;
   DNN model_;
   DNN stagedModel_;
-  bool weightsStaged_ = false;
-
-  Queue<std::shared_ptr<Request>> queue_;
-
   std::mutex weightsMutex_;
-  std::thread thread_;
+  bool weightsPending_ = false;
+  std::thread worker_;
 
-  std::atomic<uint64_t> forwards_{0};
-  std::atomic<uint64_t> positions_{0};
-  std::atomic<uint64_t> minBatch_{0};
-  std::atomic<uint64_t> maxBatch_{0};
-  std::atomic<size_t> targetBatch_{PREDICTOR_INITIAL_BATCH};
-  std::atomic<uint64_t> settleUs_{0};
-  std::atomic<uint64_t> encodeUs_{0};
-  std::atomic<uint64_t> inferUs_{0};
-  std::atomic<uint64_t> h2dUs_{0};
-  std::atomic<uint64_t> computeUs_{0};
-  std::atomic<uint64_t> d2hUs_{0};
-  std::atomic<uint64_t> overlapUs_{0};
+  std::atomic<uint64_t> forwards_{0}, positions_{0}, minBatch_{0}, maxBatch_{0};
+  std::atomic<uint64_t> settleUs_{0}, encodeUs_{0}, inferUs_{0}, h2dUs_{0};
+  std::atomic<uint64_t> computeUs_{0}, d2hUs_{0}, overlapUs_{0};
+  std::atomic<uint64_t> dispatchUs_{0}, detachUs_{0}, deliverUs_{0};
+  std::atomic<uint64_t> graphForwards_{0};
 };

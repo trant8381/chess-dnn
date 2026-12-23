@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chess DNN training dashboard</title>
+<style>
+body{background:#f2f5f9;color:#162638;font:15px/1.5 system-ui,sans-serif;margin:0}main{max-width:1150px;margin:32px auto;padding:0 18px}h1{margin-bottom:.2em}p{margin:.5em 0 1em}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:18px 0}article,details{background:white;border:1px solid #cbd7e2;border-radius:8px;padding:12px}article h2{font-size:14px;margin:0;color:#354a60}article output{display:block;font-size:23px;font-weight:650;font-variant-numeric:tabular-nums}details{margin:10px 0}summary{cursor:pointer;font-weight:650}pre{background:#f2f5f9;border-radius:4px;max-height:420px;overflow:auto;padding:10px;tab-size:2}label{font-weight:650}.muted{color:#43596d}.error{color:#9b2825}
+.plot-header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}.plot-header h2{margin-bottom:0}.plots{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:10px;margin:12px 0 20px}.plot h3{font-size:15px;margin:0 0 4px}.plot svg{width:100%;display:block}.plot svg text{fill:#42596c;font:11px system-ui,sans-serif}.grid{stroke:#d8e0e9}.series{fill:none;stroke:#225eb3;stroke-width:2;stroke-linejoin:round}.point{fill:#225eb3}.cursor{stroke:#55697b;stroke-dasharray:4 3}.readout{min-height:1.5em;margin:.15em 0 0;color:#43596d;font-variant-numeric:tabular-nums;font-size:13px}
+</style>
+</head>
+<body><main>
+<h1>Chess DNN training dashboard</h1>
+<p id="connection" role="status">Waiting for logs…</p>
+<p id="run" class="muted"></p>
+<div id="local"><label for="files">Read local run logs:</label> <input type="file" id="files" multiple accept=".log,.csv,.json"><p class="muted">If opened as a local HTML file, select any of <code>training.log</code>, <code>performance.csv</code>, <code>console.log</code> and <code>elo.json</code>. Select again to see new data.</p></div>
+<div class="cards" id="cards"></div>
+<section aria-labelledby="elo-heading">
+<h2 id="elo-heading">Engine strength · held-out matches</h2>
+<p id="elo-summary">No evaluation report for this run.</p><p id="elo-error" class="error" hidden></p>
+<div style="overflow-x:auto"><table id="elo-matches" style="width:100%;text-align:left" hidden>
+<thead><tr><th>Opponent</th><th>CCRL anchor</th><th>Games</th><th>Usable pairs</th><th>W–D–L</th><th>Score</th><th>Relative Elo (95% interval)</th><th>Failures</th></tr></thead><tbody id="elo-rows"></tbody></table></div>
+<p id="elo-note" class="muted" hidden>Matches use frozen snapshots, not live weights. W–D–L and Elo use complete, color-swapped opening pairs; pairs with engine failures are excluded. Relative Elo is conditional on the tested opponent, fixed 800-evaluation budget and match settings, not an official CCRL or human rating. Intervals do not cover anchor or protocol error.</p>
+</section>
+<section aria-labelledby="history-heading">
+<div class="plot-header"><h2 id="history-heading">Metrics over time</h2><label>Time range <select id="range"><option value="0">Full run</option><option value="60">Last minute</option><option value="300">Last 5 minutes</option><option value="900">Last 15 minutes</option></select></label></div>
+<p id="history-status" class="muted">Waiting for samples…</p><div class="plots" id="plots"></div>
+<p class="muted">The horizontal axis is elapsed run time. Trainer and process-monitor clocks start separately, so alignment is approximate at startup. Older logs timestamp predictor snapshots indirectly (positions ÷ reported positions/sec). Long runs are sampled for display; raw logs are unchanged.</p>
+</section>
+<details open><summary>Training log · losses, replay, and predictor stats</summary><pre id="training.log"></pre></details>
+<details><summary>Performance CSV · process CPU/RSS and GPU telemetry</summary><pre id="performance.csv"></pre></details>
+<details><summary>Console log · command, warnings, and exit status</summary><pre id="console.log"></pre></details>
+<p class="muted">Shows recent log lines only. Games/sec and positions/sec are run-to-date averages from trainer snapshots. CPU is normalized to one core; GPU utilization and memory are device-wide.</p>
+</main>
+<script>
+'use strict';
+const logs = ['training.log', 'performance.csv', 'console.log'];
+const byId = id => document.getElementById(id);
+const state = {};
+const recent = text => (text || '').split('\n').slice(0, -1).map(line => line.trimEnd());
+const latest = (lines, pattern) => lines.findLast(line => pattern.test(line));
+const metric = (line, name) => (line || '').match(new RegExp(`(?:^|\\s)${name}=([^\\s]+)`))?.[1];
+const num = (value, places = 0, suffix = '') => value != null && value !== '' && Number.isFinite(Number(value)) ? Number(value).toLocaleString(undefined, {maximumFractionDigits: places}) + suffix : '—';
+let runHistory = {}, lastHistory = '';
+const seconds = t => t >= 60 ? `${Math.floor(t / 60)}m ${Math.floor(t % 60)}s` : `${Math.round(t)}s`;
+const numberValue = v => v == null || v === '' ? NaN : Number(v);
+
+function chart(title, unit, points, start, end, ceiling) {
+  const panel = document.createElement('article');
+  panel.className = 'plot';
+  const heading = document.createElement('h3');
+  heading.textContent = title;
+  panel.append(heading);
+  if (!points.length) {
+    const empty = document.createElement('p'); empty.className = 'muted';
+    empty.textContent = 'No samples in this range.'; panel.append(empty); return panel;
+  }
+  const W=350, H=144, L=54, R=335, T=10, B=113;
+  const ymax = ceiling ?? (Math.max(0, ...points.map(p => p[1])) || 1);
+  const x = t => L + (R-L) * (t-start) / (end-start);
+  const y = v => B - (B-T) * v / ymax;
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', `${title} by elapsed time. Latest ${num(points.at(-1)[1], 3, unit)}.`);
+  let grid = '';
+  for (let i=0; i<=4; i++) {
+    const t = start + (end-start)*i/4, v = ymax*i/4;
+    grid += `<line class="grid" x1="${L}" x2="${R}" y1="${y(v)}" y2="${y(v)}"/><text x="${L-5}" y="${y(v)+3}" text-anchor="end">${num(v, 2)}</text>`;
+    grid += `<text x="${x(t)}" y="${B+19}" text-anchor="${i===0?'start':i===4?'end':'middle'}">${seconds(t)}</text>`;
+  }
+  const path = points.map(([t,v],i)=>`${i?'L':'M'}${x(t).toFixed(2)},${y(v).toFixed(2)}`).join(' ');
+  const [t,v] = points.at(-1);
+  svg.innerHTML = `${grid}<path class="series" d="${path}"/><circle class="point" cx="${x(t)}" cy="${y(v)}" r="3"/><line class="cursor" y1="${T}" y2="${B}" visibility="hidden"/>`;
+  const readout = document.createElement('p'); readout.className = 'readout';
+  const describe = ([time,value]) => `${num(value, 3, unit)} at ${seconds(time)}`;
+  readout.textContent = `Latest: ${describe([t,v])}`;
+  const cursor = svg.querySelector('.cursor');
+  svg.addEventListener('pointermove', event => {
+    const screen = svg.getBoundingClientRect();
+    const time = start + (end-start) * ((event.clientX-screen.left)*W/screen.width-L)/(R-L);
+    const nearest = points.reduce((a,b)=>Math.abs(b[0]-time)<Math.abs(a[0]-time)?b:a);
+    cursor.setAttribute('x1', x(nearest[0])); cursor.setAttribute('x2', x(nearest[0]));
+    cursor.setAttribute('visibility', 'visible'); readout.textContent = describe(nearest);
+  });
+  svg.addEventListener('pointerleave', () => {
+    cursor.setAttribute('visibility','hidden'); readout.textContent = `Latest: ${describe([t,v])}`;
+  });
+  panel.append(svg,readout);
+  return panel;
+}
+
+function renderHistory() {
+  const steps = (runHistory.steps ?? []).map(l => l.split(','));
+  const perf = (runHistory.perf ?? []).map(l => l.split(','));
+  const pred = (runHistory.predictor ?? []).map(l => {
+    const rate = numberValue(metric(l,'pos_per_s')), positions = numberValue(metric(l,'positions'));
+    return {line:l, time:rate > 0 ? positions/rate : positions === 0 ? 0 : NaN};
+  });
+  const final = runHistory.final?.at(-1);
+  const end = Math.max(1, numberValue(steps.at(-1)?.[11]) || 0, numberValue(perf.at(-1)?.[1]) || 0,
+    pred.at(-1)?.time || 0, numberValue(metric(final,'elapsed_s')) || 0);
+  const range = Number(byId('range').value), start = range ? Math.max(0,end-range) : 0;
+  const series = (rows, t, v) => rows.map(r=>[numberValue(t(r)),numberValue(v(r))])
+    .filter(([time,value])=>Number.isFinite(time)&&Number.isFinite(value)&&time>=start&&time<=end)
+    .sort((a,b)=>a[0]-b[0]);
+  const step = i => series(steps,r=>r[11],r=>r[i]);
+  const games = (i,key) => series(final ? [...steps,final] : steps,
+    r=>Array.isArray(r)?r[11]:metric(r,'elapsed_s'),r=>Array.isArray(r)?r[i]:metric(r,key));
+  const host = i => series(perf,r=>r[1],r=>r[i]);
+  const predictor = key => series(pred,r=>r.time,r=>metric(r.line,key));
+  const specs = [
+    ['Policy loss','', step(1)], ['Value loss','', step(2)], ['Gradient norm','', step(4)],
+    ['Optimizer steps','', step(0)], ['Games completed','', games(5,'games_completed')],
+    ['Games/sec · run average','', games(12,'games_per_s')], ['Replay samples','',step(9)],
+    ['Positions/sec · GPU 0 run average','',predictor('pos_per_s')], ['Predictor FIFO depth · GPU 0','',predictor('pending')],
+    ['Average batch size · GPU 0','',predictor('avg_batch')],
+    ['GPU 0 utilization','%',host(10),100], ['GPU 0 memory used',' MiB',host(11)],
+    ['Training process CPU','%',host(5)], ['Training process RSS',' MiB',host(6)], ['Host load (1 minute)','',host(8)],
+  ];
+  byId('plots').replaceChildren(...specs.map(([title,unit,points,ceiling])=>chart(title,unit,points,start,end,ceiling)));
+  byId('history-status').textContent = steps.length || perf.length || pred.length
+    ? `${seconds(start)}–${seconds(end)} · ${steps.length.toLocaleString()} optimizer, ${pred.length.toLocaleString()} predictor, ${perf.length.toLocaleString()} performance samples retained for plotting.`
+    : 'Waiting for samples…';
+}
+byId('range').addEventListener('change',renderHistory);
+
+// Use the same bounded sampling approach for offline logs, without loading the whole file.
+async function loadHistory(file) {
+  if (file.name === 'console.log') return;
+  const keys = file.name === 'training.log' ? ['steps','predictor','final'] : ['perf'];
+  const sample = Object.fromEntries(keys.map(key=>[key,{stride:1,count:0,points:[],last:null}]));
+  function accept(line) {
+    const key = file.name === 'training.log' ? (/^\d+,/.test(line) ? 'steps' :
+      line.startsWith('# predictor[0]') ? 'predictor' : line.startsWith('# run end:') ? 'final' : '') :
+      (line.includes(',sample,') && ['0',''].includes(line.split(',')[9]) ? 'perf' : '');
+    if (!key) return;
+    const s = sample[key];
+    if (s.count++ % s.stride === 0) {
+      s.points.push(line);
+      if(s.points.length > (key === 'final' ? 1 : 800)) {
+        s.points = s.points.filter((_,i)=>i%2===0); s.stride *= 2;
+      }
+    }
+    s.last = line;
+  }
+  const reader = file.stream().pipeThrough(new TextDecoderStream()).getReader();
+  let pending = '';
+  for (;;) {
+    const {value,done} = await reader.read();
+    if (done) break;
+    const lines = (pending + value).split('\n');
+    pending = lines.pop(); lines.forEach(accept);
+  }
+  for (const key of keys) {
+    const s = sample[key];
+    runHistory[key] = s.last !== null && (s.count-1)%s.stride ? [...s.points,s.last] : s.points;
+  }
+}
+
+function renderElo(report) {
+  if (report && (!Array.isArray(report.matches) || (report.combined != null && !Array.isArray(report.combined.interval)))) {
+    throw Error('Invalid Elo report');
+  }
+  byId('elo-matches').hidden = byId('elo-note').hidden = !report;
+  if (!report) {
+    byId('elo-summary').textContent = 'No evaluation report for this run.';
+    return;
+  }
+  const range = ([low, high]) => low == null ? (high == null ? 'interval unavailable' : `≤ ${num(Math.ceil(high))}`) :
+    high == null ? `≥ ${num(Math.floor(low))}` : `${num(Math.floor(low))} to ${num(Math.ceil(high))}`;
+  const combined = report.combined;
+  const hasInterval = combined?.interval.some(value => value != null);
+  const status = report.status === 'complete' ? (combined ? `Anchored estimate: ${num(combined.rating)} Elo (${hasInterval ? range(combined.interval) + ' at 95%' : 'interval unavailable'}).` : 'Head-to-head evaluation complete.') :
+    report.status === 'failed' ? `Evaluation did not qualify: ${report.error}` : report.status === 'stopped' ? 'Evaluation stopped.' : 'Evaluation in progress.';
+  const last = report.last_complete;
+  const lastMatch = last?.matches[0];
+  const lastSummary = lastMatch ? ` · Last completed: ${last.checkpoint}, ${lastMatch.wdl.join('–')} vs ${lastMatch.opponent}; ${lastMatch.delta == null ? range(lastMatch.delta_interval) : num(lastMatch.delta)} relative Elo` : '';
+  byId('elo-summary').textContent = `${status} Checkpoint: ${report.checkpoint} · ${report.budget} leaf evaluations/move · ${report.updated_utc}${lastSummary}`;
+  byId('elo-rows').replaceChildren(...report.matches.map(m => {
+    const tr = document.createElement('tr');
+    for (const value of [m.opponent, m.anchor ?? '—', `${m.games}/${m.expected_games}`, m.pairs, m.wdl.join('–'),
+      m.score == null ? '—' : num(m.score*100,1,'%'),
+      m.score == null ? '—' : m.delta == null ? range(m.delta_interval) : `${num(m.delta)} (${range(m.delta_interval)})`, m.failures]) {
+      const td = document.createElement('td'); td.textContent = value; tr.append(td);
+    }
+    return tr;
+  }));
+}
+
+function render() {
+  const training = recent(state['training.log']);
+  const perf = recent(state['performance.csv']);
+  const consoleLines = recent(state['console.log']);
+  const row = latest(training, /^\d+,/)?.split(',') ?? [];
+  const gpu = latest(perf, /^[^,]+,[^,]+,sample,/)?.split(',') ?? [];
+  const status = latest(perf, /^[^,]+,[^,]+,(?:started|exit|launch_error),/)?.split(',');
+  const header = latest(training, /^# chess-dnn training run/);
+  const final = latest(training, /^# run end:/);
+  const pred = latest(training, /^# predictor\[0\]/);
+  const losses = row.length ? `${num(row[1], 3)} / ${num(row[2], 3)}` : '—';
+  const warmup = latest(training, /^# replay buffer filling:/)?.match(/(\d+)\/(\d+)/);
+  const capacity = metric(header, 'replay_capacity');
+  const cards = [
+    ['Optimizer steps', num(metric(final, 'train_steps') ?? row[0])], ['Policy / value loss', losses],
+    ['Games complete', num(metric(final, 'games_completed') ?? row[5])],
+    ['Games / sec', num(metric(final, 'games_per_s') ?? row[12], 2)],
+    ['Replay samples', num(row[9] ?? warmup?.[1])], ['Replay fill', num(row[10] ?? (capacity && warmup ? 100*warmup[1]/capacity : null), 1, '%')],
+    ['Positions / sec · GPU 0', num(metric(pred, 'pos_per_s'), 0)], ['Predictor FIFO depth · GPU 0', num(metric(pred, 'pending'))],
+    ['Average batch · GPU 0', num(metric(pred, 'avg_batch'))],
+    [`GPU ${gpu[9] || ''} utilization`, num(gpu[10], 0, '%')], ['GPU memory used', num(gpu[11], 0, ' MiB')],
+    ['Training process CPU', num(gpu[5], 1, '%')], ['Training process RSS', num(gpu[6], 1, ' MiB')],
+    ['Host 1-min load', num(gpu[8], 2)],
+  ];
+  byId('cards').replaceChildren(...cards.map(([name, value]) => {
+    const card = document.createElement('article'), label = document.createElement('h2'), number = document.createElement('output');
+    label.textContent = name; number.textContent = value; card.append(label, number); return card;
+  }));
+  const command = latest(consoleLines, /^# .+ \$ /);
+  const fallbackStatus = latest(consoleLines, /^# .+ train exited with code /);
+  const statusText = status?.[2] === 'exit' ? `Exited with code ${status[3]}` :
+    status?.[2] === 'launch_error' ? 'Training failed to start' :
+    fallbackStatus ? fallbackStatus.slice(2) : (status?.[2] === 'started' || gpu.length) ?
+    `Last sample: ${gpu[0] ?? status[0]} · PID ${gpu[4] ?? status[4]}` : '';
+  byId('run').textContent = [statusText, header?.slice(2) ?? command?.slice(2)].filter(Boolean).join(' · ');
+  const tails = { 'training.log': training, 'performance.csv': perf, 'console.log': consoleLines };
+  for (const name of logs) {
+    const el = byId(name), value = tails[name].slice(-160).join('\n') || 'Waiting for log…';
+    if (el.textContent !== value) {
+      const follow = el.scrollHeight - el.scrollTop - el.clientHeight < 12;
+      el.textContent = value;
+      if (follow) el.scrollTop = el.scrollHeight;
+    }
+  }
+}
+async function fetchText(path, optional = false) {
+  const response = await fetch(path, {cache:'no-store', signal:AbortSignal.timeout(5000)});
+  if (optional && response.status === 404) return '';
+  if (!response.ok) throw Error(`${path}: HTTP ${response.status}`);
+  return response.text();
+}
+async function poll() {
+  const status = byId('connection');
+  try {
+    const [values, historyText, elo] = await Promise.all([
+      Promise.all(logs.map(name => fetchText('/logs/' + name, true))), fetchText('/history'),
+      fetchText('/elo.json', true).then(text => ({text}), error => ({error})),
+    ]);
+    try {
+      if (elo.error) throw elo.error;
+      renderElo(elo.text ? JSON.parse(elo.text) : null);
+      byId('elo-error').hidden = true;
+    } catch (error) {
+      byId('elo-error').textContent = `Could not update Elo: ${error.message}`;
+      byId('elo-error').hidden = false;
+    }
+    if (historyText !== lastHistory) {
+      runHistory = JSON.parse(historyText);
+      lastHistory = historyText;
+      renderHistory();
+    }
+    logs.forEach((name, i) => state[name] = values[i]);
+    status.className = '';
+    status.textContent = `Connected · checked at ${new Date().toLocaleTimeString()}`;
+    render();
+  } catch (error) {
+    status.className = 'error'; status.textContent = `Refresh failed: ${error.message}. Displaying last successful fetch.`;
+  } finally {
+    setTimeout(poll, 2500);
+  }
+}
+byId('files').addEventListener('change', async event => {
+  const files = Array.from(event.target.files).filter(file => logs.includes(file.name) || file.name === 'elo.json');
+  for (const file of files) {
+    if (file.name === 'elo.json') {
+      try { renderElo(JSON.parse(await file.text())); }
+      catch (error) { byId('connection').textContent = `Could not read elo.json: ${error.message}`; return; }
+      continue;
+    }
+    const start = Math.max(0, file.size - 128 * 1024);
+    const text = await file.slice(start).text();
+    state[file.name] = start ? text.slice(text.indexOf('\n') + 1) : text;
+    await loadHistory(file);
+  }
+  byId('connection').textContent = files.length ? `Loaded ${files.map(file => file.name).join(', ')}` : 'No recognized log files selected';
+  event.target.value = '';
+  render(); renderHistory();
+});
+render(); renderHistory();
+if (location.protocol !== 'file:') { byId('local').hidden = true; poll(); }
+else byId('connection').textContent = 'Offline · select files to load log contents';
+</script>
+</body>
+</html>

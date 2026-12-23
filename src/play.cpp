@@ -2,10 +2,13 @@
 #include "move_gen.h"
 #include "predictor.h"
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <torch/cuda.h>
 #include <torch/torch.h>
@@ -119,9 +122,93 @@ static std::string trim(std::string text) {
   return text.substr(start);
 }
 
+// Fixed-budget UCI mode for match runners. Each position command reconstructs
+// the game history, so the network sees previous boards and repetition counts.
+static void runUci(GlobalData &g) {
+  std::unique_ptr<Node> tree;
+  Node *root = nullptr;
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    std::istringstream input(line);
+    std::string command;
+    input >> command;
+    if (command == "uci") {
+      std::cout << "id name Chess DNN\nuciok" << std::endl;
+    } else if (command == "isready") {
+      std::cout << "readyok" << std::endl;
+    } else if (command == "ucinewgame") {
+      tree.reset();
+      root = nullptr;
+    } else if (command == "position") {
+      tree.reset();
+      root = nullptr;
+      try {
+        std::string type;
+        input >> type;
+        std::string fen = Midnight::START_FEN;
+        if (type == "fen") {
+          fen.clear();
+          for (int i = 0; i < 6; ++i) {
+            std::string field;
+            if (!(input >> field)) throw std::invalid_argument("missing FEN field");
+            if (i != 0) fen += ' ';
+            fen += field;
+          }
+        } else if (type != "startpos") {
+          throw std::invalid_argument("expected startpos or fen");
+        }
+        auto next = std::make_unique<Node>(nullptr, std::set<Node *>{}, Midnight::Position(fen));
+        Node *leaf = next.get();
+        std::string token;
+        if (input >> token) {
+          if (token != "moves") throw std::invalid_argument("expected moves");
+          while (input >> token) {
+            const auto moves = legalMoves(leaf->position);
+            const int i = findMove(moves, token);
+            if (i < 0 || uci(moves[i]) != token) {
+              throw std::invalid_argument("illegal UCI move " + token);
+            }
+            leaf = advance(leaf, moves[i]);
+          }
+        }
+        root = leaf;
+        tree = std::move(next);
+      } catch (const std::invalid_argument &error) {
+        std::cout << "info string invalid position: " << error.what() << std::endl;
+      }
+    } else if (command == "go") {
+      g.simulations = SIMULATIONS;
+      std::string token;
+      bool valid = true;
+      while (input >> token) {
+        if (token != "nodes") continue;
+        std::string count;
+        input >> count;
+        const auto *end = count.data() + count.size();
+        const auto result = std::from_chars(count.data(), end, g.simulations);
+        if (result.ec != std::errc{} || result.ptr != end || g.simulations < 1) {
+          std::cout << "info string go nodes requires a positive leaf budget" << std::endl;
+          valid = false;
+          break;
+        }
+      }
+      std::string move = "0000";
+      if (root && valid) {
+        if (Node *selected = getNextMove(root, 0.0f, g)) {
+          move = moveBetween(root, selected);
+          if (move == "?") throw std::runtime_error("could not encode best move");
+        }
+      }
+      std::cout << "bestmove " << move << std::endl;
+    } else if (command == "quit") {
+      return;
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::cerr << "usage: " << argv[0] << " checkpoint.pt [white|black]"
+    std::cerr << "usage: " << argv[0] << " checkpoint.pt [white|black|--uci]"
               << std::endl;
     return 1;
   }
@@ -140,6 +227,10 @@ int main(int argc, char **argv) {
     predictor.loadCheckpoint(path);
 
     GlobalData g = GlobalData(device, &predictor);
+    if (side == "--uci") {
+      runUci(g);
+      return 0;
+    }
     auto tree = std::make_unique<Node>(nullptr, std::set<Node *>{},
                                        Midnight::Position(Midnight::START_FEN));
     Node *root = tree.get();

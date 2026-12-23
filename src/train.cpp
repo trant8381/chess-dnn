@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <mutex>
@@ -33,8 +34,8 @@
 #include <fstream>
 
 static constexpr int TOTAL_GAMES = 100000;         // self-play games to run
-static constexpr size_t REPLAY_CAPACITY = 500000;  // positions kept
-static constexpr size_t TRAIN_MIN_SAMPLES = 100000;  // wait for this many first
+static constexpr size_t REPLAY_CAPACITY = 5000000;  // positions kept
+static constexpr size_t TRAIN_MIN_SAMPLES = 500000;  // wait for this many first
 static constexpr int64_t TRAIN_BATCH_SIZE = 256;
 static constexpr int TRAIN_PUBLISH_EVERY = 100;    // steps between publishes
 static constexpr int TRAIN_CHECKPOINT_EVERY = 1000;
@@ -155,7 +156,11 @@ static void reportPredictorStats(
           << " d2h_ms=" << ps.d2hUs / 1000.0
           << " copy_compute_overlap_ms=" << ps.overlapUs / 1000.0
           << " h2d_overlap_pct="
-          << (ps.h2dUs ? 100.0 * ps.overlapUs / ps.h2dUs : 0.0);
+          << (ps.h2dUs ? 100.0 * ps.overlapUs / ps.h2dUs : 0.0)
+          << " dispatch_ms=" << ps.dispatchUs / 1000.0
+          << " detach_ms=" << ps.detachUs / 1000.0
+          << " deliver_ms=" << ps.deliverUs / 1000.0
+          << " graph_batches=" << ps.graphForwards;
     }
     out << '\n';
   }
@@ -175,6 +180,12 @@ static void syncWeights(SharedWeights &shared, Predictor &predictor,
   std::lock_guard<std::mutex> lock(shared.mutex);
   predictor.publishWeights(shared.model);
   localVersion = shared.version.load();
+}
+
+// Evaluation readers must see a complete old or new checkpoint, never a partial write.
+static void saveCheckpoint(DNN &model) {
+  torch::save(model, "checkpoint.tmp.pt");
+  std::filesystem::rename("checkpoint.tmp.pt", "checkpoint.pt");
 }
 
 static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
@@ -265,7 +276,7 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
     torch::Tensor values = torch::empty({n});
     auto valueAcc = values.accessor<float, 1>();
     for (int64_t i = 0; i < n; i++) {
-      inputs.push_back(batch[i].input);
+      inputs.push_back(expandFeatures(batch[i].input, torch::kCPU));
       valueAcc[i] = batch[i].value;
     }
 
@@ -343,7 +354,7 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
       }
     }
     if (step % TRAIN_CHECKPOINT_EVERY == 0) {
-      torch::save(model, "checkpoint.pt");
+      saveCheckpoint(model);
       if (logFile) {
         logFile << "# checkpoint.pt saved at step " << step << '\n';
         logFile.flush();
@@ -385,7 +396,7 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
     throw std::runtime_error("No optimizer steps completed; checkpoint not written");
   }
   publishWeights(model, shared);
-  torch::save(model, "checkpoint.pt");
+  saveCheckpoint(model);
 }
 
 static void playGame(Predictor &predictor, ReplayBuffer &buffer,

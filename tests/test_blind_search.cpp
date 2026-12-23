@@ -88,10 +88,11 @@ void testMakeSample() {
 
   const Sample sample = makeSample(&root);
   const auto oracle = createState(&root, torch::Device(torch::kCPU));
-  check(sample.input.device().is_cpu(), "sample input is on CPU");
-  check(sample.input.sizes() == torch::IntArrayRef({63, 8, 8}),
+  const auto replayInput = expandFeatures(sample.input, torch::kCPU);
+  check(replayInput.device().is_cpu(), "sample input is on CPU");
+  check(replayInput.sizes() == torch::IntArrayRef({63, 8, 8}),
         "sample input has shape 63x8x8");
-  check(torch::equal(sample.input, oracle),
+  check(torch::equal(replayInput, oracle),
         "sample input agrees with createState for the root");
 
   check(sample.policy.size() == expected.size(),
