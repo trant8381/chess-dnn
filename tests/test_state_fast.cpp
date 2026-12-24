@@ -69,7 +69,7 @@ int main() {
     add(Midnight::Move(Midnight::f3, Midnight::g1));
     add(Midnight::Move(Midnight::f6, Midnight::g8));
   }
-  REQUIRE(leaf->position.has_repetition(Midnight::Position::THREE_FOLD));
+  REQUIRE(leaf->board().has_repetition(Midnight::Position::THREE_FOLD));
   std::vector<torch::Tensor> singles;
   for (Node *n : big) singles.push_back(cpuPlanes(n));
   torch::Tensor cpuB = torch::stack(singles);

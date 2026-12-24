@@ -1,5 +1,5 @@
 // CPU createState (63-plane encoder) spot checks: piece planes must equal
-// the bitboards, repetition/castling/turn/clocks planes the FEN state.
+// the bitboards, repetition/castling/clocks planes match the current perspective.
 #include "test_util.h"
 
 using namespace Midnight;
@@ -36,7 +36,7 @@ int main() {
     // board-0 repetition planes are empty for a fresh position
     REQUIRE(planes[12].sum().item<float>() == 0.0f);
     REQUIRE(planes[13].sum().item<float>() == 0.0f);
-    // turn plane (56): white -> zeros
+    // The reserved turn plane is zero for both colors.
     REQUIRE(planes[56].sum().item<float>() == 0.0f);
     // move counter (57) and fifty-move (62): zero
     REQUIRE(planes[57].sum().item<float>() == 0.0f);
@@ -54,7 +54,7 @@ int main() {
     auto hist = constructHistory(root);
     torch::Tensor planes = createState(hist, dev);
 
-    REQUIRE(planes[56].sum().item<float>() == 64.0f);  // black to move -> ones
+    REQUIRE(planes[56].sum().item<float>() == 0.0f);  // Black is canonical White.
     REQUIRE((planes[57] == 0.07f).all().item<bool>()); // fullmove 4, black to move
     REQUIRE((planes[62] == 0.06f).all().item<bool>());
     for (int p = 58; p <= 61; p++) {
@@ -109,8 +109,8 @@ int main() {
   // 5. Check every cell in every plane, with distinct real histories and
   // independent expectations for all four asymmetric castling flags.
   {
-    Node early(nullptr, {}, Position("r3k2r/8/8/8/8/8/8/R3K2R b Kq - 3 5"));
-    Node late(&early, {}, Position("r3k2r/7p/8/8/8/8/P7/R3K2R w Qk - 9 12"));
+    Node early(nullptr, {}, Position("r3k2r/6p1/8/8/8/8/1P6/R3K2R w Kq - 3 5"));
+    Node late(&early, {}, Position("r3k2r/7p/8/8/8/8/P7/R3K2R b Qk - 9 12"));
     const auto planes = createState(&late, dev);
     REQUIRE(planes.sizes() == torch::IntArrayRef({INPUT_PLANES, 8, 8}));
     REQUIRE(planes.dtype() == torch::kFloat32);
@@ -118,17 +118,17 @@ int main() {
     REQUIRE(planes.equal(createState(constructHistory(&late), dev)));
     const auto a = planes.accessor<float, 3>();
     const Position start(START_FEN);
-    const Position *expected[] = {&late.position, &early.position, &start, &start};
-    const float scalars[] = {0.0f, 0.22f, 0.0f, 1.0f, 1.0f, 0.0f, 0.09f};
+    const Position *expected[] = {&late.board(), &early.board(), &start, &start};
+    const float scalars[] = {0.0f, 0.23f, 1.0f, 0.0f, 0.0f, 1.0f, 0.09f};
     for (int sq = 0; sq < 64; ++sq) {
       const int rank = sq / 8;
       const int file = sq % 8;
       for (int t = 0; t < HISTORY_BOARDS; ++t) {
-        const Piece p = expected[t]->piece_at(Square(sq));
+        const Piece p = expected[t]->piece_at(Square((7 - rank) * 8 + file));
         for (int color = 0; color < 2; ++color) {
           for (int type = 0; type < 6; ++type) {
             REQUIRE_EQ(a[t * 14 + color * 6 + type][rank][file],
-                       static_cast<float>(p == Piece(color * 8 + type)));
+                       static_cast<float>(p == Piece((1 - color) * 8 + type)));
           }
         }
         REQUIRE_EQ(a[t * 14 + 12][rank][file], 0.0f);

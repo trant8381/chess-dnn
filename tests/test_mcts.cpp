@@ -2,6 +2,7 @@
 // real visit statistics, temperature modes, terminal handling, and a short
 // pruned self-play progression. Runs on CPU and GPU (argv: cpu / gpu).
 #include "test_util.h"
+#include <algorithm>
 
 static bool isOneLegalMove(const Midnight::Position &rootPos,
                            const Midnight::Position &childPos) {
@@ -16,6 +17,96 @@ static bool isOneLegalMove(const Midnight::Position &rootPos,
     if (copy.fen() == childPos.fen()) return true;
   }
   return false;
+}
+
+// Run the real encoder, predictor (including compact policy gathering), and
+// search. The small deterministic network reads pawns on canonical e2/e7;
+// none of the expected values or policy slots use the code under test.
+static void testSideToMoveEvaluation(Predictor &predictor) {
+  constexpr int e2 = 12, e7 = 52, g6 = 46;
+  constexpr int forwardOne = 21, forwardTwo = 22, backwardTwo = 43;
+  constexpr int e2e4 = e2 * 73 + forwardTwo;
+  DNN model;
+  {
+    torch::NoGradGuard guard;
+    for (auto &p : model->parameters()) p.zero_();
+    auto params = model->named_parameters();
+    // Combine the current own/opponent pawn planes. The tower is an identity.
+    params["conv.conv.weight"][0][0][1][1].fill_(1);
+    params["conv.conv.weight"][0][6][1][1].fill_(1);
+    params["conv.batchNorm.weight"][0].fill_(1);
+    params["valueHead.conv.conv.weight"][0][0][0][0].fill_(1);
+    params["valueHead.conv.batchNorm.weight"][0].fill_(1);
+    params["valueHead.fc1.weight"][0][e2].fill_(0.2f);
+    params["valueHead.fc1.weight"][0][e7].fill_(0.4f);
+    params["valueHead.fc1.bias"][0].fill_(0.1f);
+    params["valueHead.fc2.weight"][0][0].fill_(1);
+
+    auto &logits = params["policyHead.fc.bias"];
+    logits.fill_(-8);
+    logits[e2 * 73 + forwardOne].fill_(0);
+    logits[e2e4].fill_(16);
+    logits[g6 * 73 + forwardOne].fill_(16); // Qg7# in the mate fixture.
+    logits[e7 * 73 + backwardTwo].fill_(25); // Illegal in the canonical fixtures.
+  }
+  predictor.publishWeights(model);
+
+  // Two eval-mode BNs with default running variance 1 and eps 1e-5.
+  const auto value = [](float pawnTerm) {
+    return std::tanh(0.1f + pawnTerm / 1.00001f);
+  };
+  const float v0 = value(0.6f), v1 = value(0.2f), v2 = value(0);
+  const auto near = [](float actual, float expected) {
+    REQUIRE(std::abs(actual - expected) < 2e-4f);
+  };
+  const auto mostVisited = [](const Node &node) {
+    return *std::max_element(node.children.begin(), node.children.end(),
+                             [](const Node *a, const Node *b) {
+                               return a->visitCount < b->visitCount;
+                             });
+  };
+
+  for (bool black : {false, true}) {
+    const auto start = black
+        ? "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"
+        : Midnight::START_FEN.c_str();
+    Node root(nullptr, {}, Midnight::Position(start));
+    GlobalData g(predictor.device(), &predictor);
+    g.simulations = 3;
+    auto *child = getNextMove(&root, 0, g);
+    REQUIRE(child && testutil::uci(child->moveFromParent) == (black ? "e7e5" : "e2e4"));
+    REQUIRE(child->policyEval > 0.999f);
+    REQUIRE(!child->children.empty());
+    const auto *grandchild = mostVisited(*child);
+    REQUIRE(testutil::uci(grandchild->moveFromParent) == (black ? "e2e4" : "e7e5"));
+    REQUIRE(grandchild->policyEval > 0.999f);
+    REQUIRE_EQ(g.lastEvaluations, 3);
+    REQUIRE_EQ(root.visitCount, 3U);
+    REQUIRE_EQ(child->visitCount, 2U);
+    REQUIRE_EQ(grandchild->visitCount, 1U);
+    near(root.valueEval, v0);
+    near(child->valueEval, v1);
+    near(grandchild->valueEval, v2);
+    near(root.totalValue, v0 - v1 + v2);
+    near(child->totalValue, v1 - v2);
+    near(grandchild->totalValue, v2);
+    const auto sample = makeSample(&root);
+    REQUIRE_EQ(sample.policy.size(), root.children.size());
+    const auto target = std::find_if(sample.policy.begin(), sample.policy.end(),
+                                     [](const auto &slot) { return slot.first == e2e4; });
+    REQUIRE(target != sample.policy.end());
+    REQUIRE_EQ(target->second, 1.0f);
+
+    Node mate(nullptr, {}, Midnight::Position(black ? "8/8/8/8/8/5kq1/8/7K b - - 0 1"
+                                                   : "7k/8/5KQ1/8/8/8/8/8 w - - 0 1"));
+    g.simulations = 8;
+    auto *mated = getNextMove(&mate, 0, g);
+    REQUIRE(mated && testutil::uci(mated->moveFromParent) == (black ? "g3g2" : "g6g7"));
+    REQUIRE_EQ(terminalValue(mated->board()), -1.0f);
+    REQUIRE_EQ(mated->valueEval, INFINITY); // Terminal: not evaluated by the net.
+    REQUIRE_EQ(mated->totalValue, -static_cast<float>(mated->visitCount));
+    REQUIRE(mate.totalValue > 0);
+  }
 }
 
 int main(int argc, char **argv) {
@@ -34,8 +125,8 @@ int main(int argc, char **argv) {
     REQUIRE(sel != nullptr);
     REQUIRE(sel->visitCount > 0);
     REQUIRE(root->visitCount > 0);
-    REQUIRE(isOneLegalMove(root->position, sel->position));
-    REQUIRE(sel->evaluated && std::isfinite(sel->valueEval));
+    REQUIRE(isOneLegalMove(root->board(), sel->board()));
+    REQUIRE(sel->valueEval != INFINITY);
     delete root;  // frees the whole subtree incl. sel
   }
 
@@ -46,7 +137,7 @@ int main(int argc, char **argv) {
     Node *sel = getNextMove(root, 1.0f, g);
     REQUIRE(sel != nullptr);
     REQUIRE(sel->visitCount > 0);
-    REQUIRE(isOneLegalMove(root->position, sel->position));
+    REQUIRE(isOneLegalMove(root->board(), sel->board()));
     delete root;
   }
 
@@ -68,7 +159,7 @@ int main(int argc, char **argv) {
       Node *sel = getNextMove(root, 1.0f, g);
       REQUIRE(sel != nullptr);
       REQUIRE(sel->visitCount > 0);
-      REQUIRE(isOneLegalMove(root->position, sel->position));
+      REQUIRE(isOneLegalMove(root->board(), sel->board()));
       Node *old = root;
       old->children.erase(sel);
       root = sel;
@@ -91,6 +182,8 @@ int main(int argc, char **argv) {
     REQUIRE_EQ(terminalValue(fifty), 0.0f);
   }
 
+  testSideToMoveEvaluation(predictor);
+
   // Failed submission leaves no dangling request and the tree can be freed.
   {
     predictor.stop();
@@ -102,7 +195,7 @@ int main(int argc, char **argv) {
       rejected = true;
     }
     REQUIRE(rejected);
-    REQUIRE(g.requests.empty() && g.pendingHashes.empty());
+    REQUIRE(g.requests.empty());
     REQUIRE(!root.pendingEval);
   }
 

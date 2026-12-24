@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Launch training, continuous Elo matches, and the loopback dashboard together."""
 import argparse
+import math
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -60,6 +61,9 @@ def launch(args):
                         '--total-games', args.games, '--par-games', args.workers,
                         '--simulations', 800, '--min-samples', args.warmup,
                         '--replay-capacity', args.capacity, '--train-batch', 256,
+                        '--c-puct', args.c_puct, '--prior-temperature', args.prior_temperature,
+                        '--replay-draws-per-position', args.replay_draws_per_position,
+                        *(['--init-checkpoint', args.init_checkpoint] if args.init_checkpoint else []),
                         child_env=train_env, stop_signal=signal.SIGINT)
         evaluator = start('evaluator', 'continuous_elo.py', run, '--play', args.play,
                           '--fastchess', args.fastchess, '--opponent', args.opponent,
@@ -91,6 +95,10 @@ def main():
     for name in ('fastchess', 'opponent', 'openings'):
         parser.add_argument(f'--{name}', required=True, type=Path)
     parser.add_argument('--bootstrap', type=Path, help='optional evaluator checkpoint before training publishes one')
+    parser.add_argument('--init-checkpoint', type=Path, help='warm-start model weights only; replay and SGD start fresh')
+    parser.add_argument('--c-puct', type=float, default=3)
+    parser.add_argument('--prior-temperature', type=float, default=5)
+    parser.add_argument('--replay-draws-per-position', type=int, default=4)
     parser.add_argument('--tcmalloc', type=Path, help='preload this allocator for training')
     for flag, default in (('port', 18766), ('games', 100000), ('workers', 32),
                           ('warmup', 500000), ('capacity', 5000000),
@@ -100,7 +108,10 @@ def main():
     if not 1 <= args.port <= 65535 or not 0 < args.warmup <= args.capacity or min(
             args.games, args.workers, args.pairs, args.match_workers) < 1:
         parser.error('invalid port, game/worker counts, or replay settings')
-    for name in ('train', 'play', 'fastchess', 'opponent', 'openings', 'bootstrap', 'tcmalloc'):
+    if (not all(math.isfinite(v) and v > 0 for v in (args.c_puct, args.prior_temperature))
+            or args.replay_draws_per_position < 0):
+        parser.error('invalid search settings or replay draw cap')
+    for name in ('train', 'play', 'fastchess', 'opponent', 'openings', 'bootstrap', 'init_checkpoint', 'tcmalloc'):
         path = getattr(args, name)
         if path is None:
             continue

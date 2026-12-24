@@ -1,3 +1,4 @@
+#include "checkpoint.h"
 #include "predictor.h"
 #include "create_state.h"
 #ifdef HAS_CUDA
@@ -59,28 +60,48 @@ Predictor::Predictor(const torch::Device &device)
   worker_ = std::thread(&Predictor::run, this);
 }
 
-Predictor::Predictor(size_t cap, BatchForward forward)
-    : device_(torch::kCPU), pipelined_(false), batchSize_(cap),
-      forward_(forward), model_(nullptr), stagedModel_(nullptr) {
-  if (!forward || !cap)
-    throw std::invalid_argument("expected evaluator and positive batch size");
-  worker_ = std::thread(&Predictor::run, this);
-}
-
 Predictor::~Predictor() {
   stop();
   worker_.join();
 }
 
-std::shared_ptr<Request> Predictor::enqueue(Node *node) {
-  auto request = std::make_shared<Request>(node);
+void Request::deliver(const std::shared_ptr<const PredictionBatch> &batch,
+                      int64_t row, bool compact) {
+  if (compact || policyIndices.empty()) {
+    const auto width = compact ? static_cast<int64_t>(policyIndices.size())
+                               : batch->policies.size(1);
+    promise.set_value(Prediction{batch, row, width});
+    return;
+  }
+  auto policy = batch->policies.select(0, row)
+                    .index_select(0, torch::tensor(policyIndices, torch::kInt64))
+                    .unsqueeze(0);
+  const auto width = policy.size(1);
+  auto selected = std::make_shared<const PredictionBatch>(PredictionBatch{
+      batch->values.narrow(0, row, 1), std::move(policy)});
+  promise.set_value(Prediction{std::move(selected), 0, width});
+}
+
+std::shared_ptr<Request> Predictor::enqueue(Node *node,
+                                            std::vector<int64_t> policyIndices,
+                                            std::vector<Midnight::Move> legalMoves) {
+  const int64_t count = POLICY_SIZE;
+  for (const auto index : policyIndices) {
+    if (index < 0 || index >= count)
+      throw std::out_of_range("policy index outside model output");
+  }
+  // The predictor thread only reads positions; finish lazy materialization
+  // on the submitting thread before publishing the request.
+  if (node)
+    (void)node->board();
+  auto request = std::make_shared<Request>(node, std::move(policyIndices),
+                                          std::move(legalMoves));
   requests_.push(request,
                  timelinePath_.empty() ? nullptr : &request->enqueuedAt);
   return request;
 }
 
 void Predictor::publishWeights(const DNN &src) {
-  if (forward_) throw std::logic_error("custom evaluator has no weights");
   std::lock_guard lock(weightsMutex_);
   copyWeights(src, stagedModel_);
   weightsPending_ = true;
@@ -88,7 +109,7 @@ void Predictor::publishWeights(const DNN &src) {
 
 void Predictor::loadCheckpoint(const std::string &path) {
   DNN loaded;
-  torch::load(loaded, path, torch::kCPU);
+  loadNetworkCheckpoint(loaded, path);
   publishWeights(loaded);
 }
 
@@ -184,15 +205,16 @@ void Predictor::runSerial() {
       applyWeights();
       const auto start = Clock::now();
       torch::Tensor input;
-      std::vector<Node *> nodes;
-      if (forward_ || device_.is_cuda()) {
+#ifdef HAS_CUDA
+      if (device_.is_cuda()) {
+        std::vector<Node *> nodes;
         nodes.reserve(wave.size());
         for (const auto &req : wave)
           nodes.push_back(req->node);
-#ifdef HAS_CUDA
-        if (!forward_) input = createStateFast(nodes, device_);
+        input = createStateFast(nodes, device_);
+      } else
 #endif
-      } else {
+      {
         std::vector<torch::Tensor> rows;
         rows.reserve(wave.size());
         for (const auto &req : wave)
@@ -201,17 +223,13 @@ void Predictor::runSerial() {
       }
       const auto encoded = Clock::now();
       recordBatch(wave.size());
-      auto output = forward_ ? forward_(nodes) : model_->forward(input);
-      if (output.policy.dim() != 2 || output.policy.size(0) != count ||
-          output.policy.size(1) != 4672)
-        throw std::runtime_error("predictor: expected one 4672-logit row per request");
-      auto values = output.value.reshape({count}).to(torch::kCPU).unbind(0);
-      auto policies = output.policy.to(torch::kCPU).unbind(0);
+      auto output = model_->forward(input);
+      auto batch = std::make_shared<const PredictionBatch>(PredictionBatch{
+          output.value.reshape({count}).to(torch::kCPU),
+          output.policy.to(torch::kCPU).contiguous()});
       const auto ready = Clock::now();
-      for (size_t i = 0; i < wave.size(); ++i) {
-        wave[i]->promise.set_value(
-            Eval(std::move(values[i]), std::move(policies[i])));
-      }
+      for (size_t i = 0; i < wave.size(); ++i)
+        wave[i]->deliver(batch, i, false);
       settleUs_.fetch_add(us(settle), std::memory_order_relaxed);
       encodeUs_.fetch_add(us(encoded - start), std::memory_order_relaxed);
       inferUs_.fetch_add(us(ready - encoded), std::memory_order_relaxed);

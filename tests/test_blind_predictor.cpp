@@ -1,3 +1,4 @@
+#include "checkpoint.h"
 #include "node.h"
 #include "predictor.h"
 
@@ -87,7 +88,7 @@ int main() {
          std::to_string(
              std::chrono::steady_clock::now().time_since_epoch().count()) +
          ".pt")};
-    torch::save(source, checkpoint.path.string());
+    saveNetworkCheckpoint(source, checkpoint.path.string());
 
     // Declaration order keeps every borrowed node alive on test failure.
     auto referenceNode = makeNode(fens[0]);
@@ -102,8 +103,8 @@ int main() {
     auto loadedRequest = loaded.enqueue(referenceNode.get());
     await(publishedRequest);
     await(loadedRequest);
-    const Eval publishedEval = publishedRequest->future.get();
-    const Eval loadedEval = loadedRequest->future.get();
+    const Eval publishedEval = publishedRequest->future.get().asEval();
+    const Eval loadedEval = loadedRequest->future.get().asEval();
     checkEval(publishedEval);
     checkEval(loadedEval);
     require(torch::allclose(publishedEval.value, loadedEval.value),
@@ -150,11 +151,11 @@ int main() {
     std::vector<Eval> evaluations;
     evaluations.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-      evaluations.push_back(requests[i]->future.get());
+      evaluations.push_back(requests[i]->future.get().asEval());
       checkEval(evaluations.back());
       auto serial = loaded.enqueue(nodes[i].get());
       await(serial);
-      const Eval expected = serial->future.get();
+      const Eval expected = serial->future.get().asEval();
       require(torch::allclose(evaluations.back().value, expected.value),
               "concurrent request returned another position's value");
       require(torch::allclose(evaluations.back().policy, expected.policy),
@@ -190,7 +191,7 @@ int main() {
     published.stop();
     for (const auto &request : drainRequests) {
       await(request);
-      checkEval(request->future.get());
+      checkEval(request->future.get().asEval());
     }
     bool rejected = false;
     try {

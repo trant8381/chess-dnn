@@ -8,6 +8,8 @@ using namespace Midnight;
 
 using History = std::array<Position, HISTORY_BOARDS>;
 
+// All boards share the newest side-to-move perspective: our six piece
+// planes first, then theirs, followed by the two repetition planes.
 struct StateFeatures {
   std::array<uint64_t, HISTORY_BOARDS * 14> bitboards;
   std::array<float, 7> scalars;

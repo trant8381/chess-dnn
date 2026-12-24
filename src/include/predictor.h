@@ -11,17 +11,49 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
 
+// Owns contiguous, CPU FP32 results independently of any reusable DMA slot.
+struct PredictionBatch {
+  torch::Tensor values;   // [batch]
+  torch::Tensor policies; // [batch, stride]
+};
+
+struct Prediction {
+  std::shared_ptr<const PredictionBatch> batch;
+  int64_t row;
+  int64_t width;
+
+  float value() const { return batch->values.const_data_ptr<float>()[row]; }
+  // Valid for as long as this prediction (or another batch owner) lives.
+  std::span<const float> policy() const {
+    return {batch->policies.const_data_ptr<float>() + row * batch->policies.size(1),
+            static_cast<size_t>(width)};
+  }
+  Eval asEval() const {
+    return Eval(batch->values.select(0, row),
+                batch->policies.select(0, row).narrow(0, 0, width));
+  }
+};
+
 struct Request {
-  explicit Request(Node *position)
-      : node(position), future(promise.get_future()) {}
+  explicit Request(Node *position, std::vector<int64_t> indices,
+                   std::vector<Midnight::Move> moves)
+      : node(position), policyIndices(std::move(indices)),
+        legalMoves(std::move(moves)), future(promise.get_future()) {}
 
   Node *node; // Borrowed until the future is fulfilled.
-  std::promise<Eval> promise;
-  std::future<Eval> future;
+  // Empty indices request the full policy row. Otherwise return logits in the
+  // listed order (including duplicates) without changing their precision.
+  const std::vector<int64_t> policyIndices;
+  const std::vector<Midnight::Move> legalMoves;
+  void deliver(const std::shared_ptr<const PredictionBatch> &batch, int64_t row,
+               bool compact);
+  std::promise<Prediction> promise;
+  std::future<Prediction> future;
   std::chrono::steady_clock::time_point enqueuedAt{};
 };
 
@@ -42,35 +74,25 @@ struct PredictorStatsSnapshot {
   bool pipelined = false;
   uint64_t dispatchUs = 0; // CPU time issuing forward and output copying
   uint64_t detachUs = 0;   // bulk CPU copy out of the reusable pinned slot
-  uint64_t deliverUs = 0;  // CPU time creating row views and resolving futures
+  uint64_t deliverUs = 0;  // host time publishing results and resolving futures
   uint64_t graphForwards = 0;
 };
 
-// Search only needs asynchronous position evaluation, not weight management.
-class Evaluator {
-public:
-  virtual ~Evaluator() = default;
-  virtual std::shared_ptr<Request> enqueue(Node *node) = 0;
-  virtual size_t maxBatchTarget() const = 0;
-};
-
-class Predictor : public Evaluator {
+class Predictor {
 public:
   explicit Predictor(const torch::Device &device);
-  // CPU backend for deterministic evaluators. Use the same FIFO, row
-  // delivery and shutdown as inference, without constructing any networks.
-  using BatchForward = Eval (*)(const std::vector<Node *> &);
-  Predictor(size_t batchSize, BatchForward forward);
-  ~Predictor() override;
+  ~Predictor();
 
-  std::shared_ptr<Request> enqueue(Node *node) override;
+  std::shared_ptr<Request> enqueue(Node *node,
+                                   std::vector<int64_t> policyIndices = {},
+                                   std::vector<Midnight::Move> legalMoves = {});
   void publishWeights(const DNN &src);
   void loadCheckpoint(const std::string &path);
   DNN &model() {
     return model_;
   } // Offline inspection only; publish to change weights.
   const torch::Device &device() const { return device_; }
-  size_t maxBatchTarget() const override { return batchSize_; }
+  size_t maxBatchTarget() const { return batchSize_; }
   size_t pendingRequestCount() const { return requests_.size(); }
   PredictorStatsSnapshot stats() const;
   void stop(); // Close submissions, drain every accepted request, then join on
@@ -91,7 +113,6 @@ private:
   const bool pipelined_;
   const size_t batchSize_;
   const std::string timelinePath_;
-  const BatchForward forward_ = nullptr;
   Queue<std::shared_ptr<Request>> requests_;
   DNN model_;
   DNN stagedModel_;

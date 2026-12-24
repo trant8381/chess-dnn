@@ -59,10 +59,67 @@ void testPolicyIndex() {
     for (const auto &move : moves) {
       const int index = policyIndex(position, move);
       check(index >= 0 && index < 4672, "policyIndex is in [0, 4672)");
+      const int src = position.turn() == Midnight::BLACK
+                          ? (7 - move.from() / 8) * 8 + move.from() % 8
+                          : move.from();
+      check(index / 73 == src, "policy index belongs to the canonical source square");
       check(indices.insert(index).second,
             "legal moves in one position have distinct policy indices");
     }
   }
+}
+
+void testMirroredPolicy() {
+  // Swapping colors and ranks preserves all policy indices. These positions
+  // exercise capture promotions, asymmetric castling, and en passant.
+  bool underpromotion = false, shortCastle = false, longCastle = false, enPassant = false;
+  for (const auto &[blackFen, whiteFen] : {
+           std::pair{"4k3/8/8/8/8/8/2p5/1R1NK3 b - - 0 1",
+                     "1r1nk3/2P5/8/8/8/8/8/4K3 w - - 0 1"},
+           std::pair{"r3k2r/8/8/8/3pP3/8/8/R3K2R b Kq e3 0 1",
+                     "r3k2r/8/8/3Pp3/8/8/8/R3K2R w Qk e6 0 1"},
+           std::pair{"r3k2r/8/8/8/8/8/8/R3K2R b Qk - 0 1",
+                     "r3k2r/8/8/8/8/8/8/R3K2R w Kq - 0 1"},
+           std::pair{"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1",
+                     Midnight::START_FEN.c_str()}}) {
+    const Midnight::Position black(blackFen), white(whiteFen);
+    auto blackMoves = createMovelistVec(black);
+    auto whiteMoves = createMovelistVec(white);
+    check(blackMoves.size() == whiteMoves.size(), "mirrored legal-move counts agree");
+    Node blackRoot(nullptr, {}, black);
+    std::unordered_map<int, uint32_t> expected;
+    uint32_t total = 0;
+    for (size_t i = 0; i < blackMoves.size(); ++i) {
+      const auto move = blackMoves[i];
+      underpromotion |= move.type() == (Midnight::PR_ROOK | Midnight::CAPTURE_TYPE);
+      shortCastle |= move.type() == Midnight::OO;
+      longCastle |= move.type() == Midnight::OOO;
+      enPassant |= move.type() == Midnight::ENPASSANT;
+      const auto flipSquare = [](int sq) { return (7 - sq / 8) * 8 + sq % 8; };
+      auto mirrored = std::find_if(whiteMoves.begin(), whiteMoves.end(), [&](auto whiteMove) {
+        return whiteMove.from() == flipSquare(move.from()) &&
+               whiteMove.to() == flipSquare(move.to()) && whiteMove.type() == move.type();
+      });
+      check(mirrored != whiteMoves.end(), "black move has a mirrored legal white move");
+      if (mirrored == whiteMoves.end()) continue;
+      const int index = policyIndex(white, *mirrored);
+      check(policyIndex(black, move) == index, "mirrored moves share a policy index");
+      auto *child = new Node(&blackRoot, move, 0);
+      blackRoot.children.insert(child);
+      child->visitCount = i;
+      total += child->visitCount;
+      expected.emplace(index, child->visitCount);
+    }
+    const auto sample = makeSample(&blackRoot);
+    check(sample.policy.size() == whiteMoves.size(), "black replay covers all mirrored moves");
+    for (const auto &[index, share] : sample.policy) {
+      auto it = expected.find(index);
+      check(it != expected.end() && std::abs(share - float(it->second) / total) < 1e-6f,
+            "black replay stores the visit share at the canonical index");
+    }
+  }
+  check(underpromotion && shortCastle && longCastle && enPassant,
+        "mirrored fixtures generated all three special-move types");
 }
 
 void testMakeSample() {
@@ -70,17 +127,23 @@ void testMakeSample() {
   Node root(nullptr, {}, position);
 
   const auto moves = createMovelistVec(position);
-  check(moves.size() >= 2, "sample fixture has at least two legal moves");
-  if (moves.size() < 2) {
+  check(moves.size() >= 3, "sample fixture has at least three legal moves");
+  if (moves.size() < 3) {
     return;
   }
 
   std::unordered_map<int, float> expected;
-  const std::uint32_t visits[] = {2, 3};
-  for (std::size_t i = 0; i < 2; ++i) {
+  const std::uint32_t visits[] = {2, 3, 0};
+  for (std::size_t i = 0; i < 3; ++i) {
     auto next = position;
     playMove(next, moves[i]);
-    Node *child = addChild(root, next);
+    Node *child = i == 0 ? new Node(&root, moves[i], 0.0f)
+                         : addChild(root, next);
+    if (i == 0) {
+      root.children.insert(child);
+      check(child->board().fen() == next.fen(),
+            "deferred child materializes the exact played board");
+    }
     child->visitCount = visits[i];
     expected.emplace(policyIndex(position, moves[i]),
                      static_cast<float>(visits[i]) / 5.0f);
@@ -96,7 +159,7 @@ void testMakeSample() {
         "sample input agrees with createState for the root");
 
   check(sample.policy.size() == expected.size(),
-        "sample policy contains exactly the visited root children");
+        "sample policy contains all expanded root children, even those with zero visits");
   std::unordered_set<int> seen;
   for (const auto &[index, probability] : sample.policy) {
     const auto it = expected.find(index);
@@ -135,7 +198,7 @@ void testSearch() {
     check(selected->parent == &root, "selected search child links to its root");
     bool legal = false;
     for (const auto hash : expected) {
-      legal = legal || selected->position.hash() == hash;
+      legal = legal || selected->board().hash() == hash;
     }
     check(legal, "search returns a child representing a legal move");
   }
@@ -147,10 +210,10 @@ void testSearch() {
     if (child != nullptr) {
       bool legal = false;
       for (const auto hash : expected) {
-        legal = legal || child->position.hash() == hash;
+        legal = legal || child->board().hash() == hash;
       }
       check(legal, "every expanded child represents a legal move");
-      check(expanded.insert(child->position.hash()).second,
+      check(expanded.insert(child->board().hash()).second,
             "each legal child is expanded only once");
       check(std::isfinite(child->policyEval) && child->policyEval >= 0.0f,
             "each legal child has a valid prior");
@@ -175,12 +238,54 @@ void testSearch() {
         "terminal search returns with no outstanding requests");
 }
 
+void testRootNoise() {
+  Predictor predictor{torch::Device(torch::kCPU)};
+  GlobalData data(torch::Device(torch::kCPU), &predictor);
+  std::mt19937_64 rng(17);
+  data.rootNoise = true;
+  data.gameRng = &rng;
+  data.simulations = 1;
+  Node root(nullptr, {}, Midnight::Position(Midnight::START_FEN));
+  auto *selected = getNextMove(&root, 0, data);
+  check(selected != nullptr, "noise on initial expansion still yields a move");
+  std::unordered_map<Node *, std::pair<float, float>> priors;
+  auto verify = [&] {
+    double sum = 0;
+    for (Node *child : root.children) {
+      sum += child->noisyRootPrior;
+      check(child->noisyRootPrior >= (1 - DIRICHLET_EPSILON) * child->policyEval - 1e-7,
+            "root noise is mixed, not substituted for the network prior");
+    }
+    check(std::abs(sum - 1) < 1e-6, "noisy priors sum to one");
+  };
+  verify();
+  for (Node *child : root.children)
+    priors.emplace(child, std::pair{child->policyEval, child->noisyRootPrior});
+  getNextMove(&root, 0, data);
+  verify();
+  bool changed = false;
+  for (Node *child : root.children) {
+    check(child->policyEval == priors.at(child).first, "base network prior is not mutated");
+    changed |= child->noisyRootPrior != priors.at(child).second;
+    for (Node *grandchild : child->children)
+      check(grandchild->noisyRootPrior == 0, "noise is not used at interior nodes");
+  }
+  check(changed, "retained root gets a fresh noise draw");
+  for (auto *child : root.children) child->terminalEval = 0;
+  const auto before = root.visitCount;
+  getNextMove(&root, 0, data);
+  check(data.lastEvaluations == 0 && root.visitCount > before,
+        "exhausted retained root records real visits without network requests");
+}
+
 } // namespace
 
 int main() {
   testPolicyIndex();
+  testMirroredPolicy();
   testMakeSample();
   testSearch();
+  testRootNoise();
 
   if (failures != 0) {
     std::cerr << failures << " test(s) failed\n";
