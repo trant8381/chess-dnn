@@ -17,10 +17,12 @@ struct Node {
   uint32_t batch_visitCount = 0;
   uint32_t batchNum = 0;
 
-  bool initialized = false;
+  bool evaluated = false;
   bool root = false;
 
-  float valueEval = INFINITY;
+  // Legal move generation order breaks PUCT and visit ties, not addresses.
+  uint32_t moveOrder = 0;
+  float valueEval = 0;
   float policyEval = 0;
   bool pendingEval = false;
 

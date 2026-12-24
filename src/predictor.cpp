@@ -59,6 +59,14 @@ Predictor::Predictor(const torch::Device &device)
   worker_ = std::thread(&Predictor::run, this);
 }
 
+Predictor::Predictor(size_t cap, BatchForward forward)
+    : device_(torch::kCPU), pipelined_(false), batchSize_(cap),
+      forward_(forward), model_(nullptr), stagedModel_(nullptr) {
+  if (!forward || !cap)
+    throw std::invalid_argument("expected evaluator and positive batch size");
+  worker_ = std::thread(&Predictor::run, this);
+}
+
 Predictor::~Predictor() {
   stop();
   worker_.join();
@@ -72,6 +80,7 @@ std::shared_ptr<Request> Predictor::enqueue(Node *node) {
 }
 
 void Predictor::publishWeights(const DNN &src) {
+  if (forward_) throw std::logic_error("custom evaluator has no weights");
   std::lock_guard lock(weightsMutex_);
   copyWeights(src, stagedModel_);
   weightsPending_ = true;
@@ -175,16 +184,15 @@ void Predictor::runSerial() {
       applyWeights();
       const auto start = Clock::now();
       torch::Tensor input;
-#ifdef HAS_CUDA
-      if (device_.is_cuda()) {
-        std::vector<Node *> nodes;
+      std::vector<Node *> nodes;
+      if (forward_ || device_.is_cuda()) {
         nodes.reserve(wave.size());
         for (const auto &req : wave)
           nodes.push_back(req->node);
-        input = createStateFast(nodes, device_);
-      } else
+#ifdef HAS_CUDA
+        if (!forward_) input = createStateFast(nodes, device_);
 #endif
-      {
+      } else {
         std::vector<torch::Tensor> rows;
         rows.reserve(wave.size());
         for (const auto &req : wave)
@@ -193,7 +201,10 @@ void Predictor::runSerial() {
       }
       const auto encoded = Clock::now();
       recordBatch(wave.size());
-      auto output = model_->forward(input);
+      auto output = forward_ ? forward_(nodes) : model_->forward(input);
+      if (output.policy.dim() != 2 || output.policy.size(0) != count ||
+          output.policy.size(1) != 4672)
+        throw std::runtime_error("predictor: expected one 4672-logit row per request");
       auto values = output.value.reshape({count}).to(torch::kCPU).unbind(0);
       auto policies = output.policy.to(torch::kCPU).unbind(0);
       const auto ready = Clock::now();

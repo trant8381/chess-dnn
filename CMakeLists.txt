@@ -132,6 +132,23 @@ if (BUILD_TESTING)
   add_test(NAME queue COMMAND test_queue)
   set_tests_properties(queue PROPERTIES TIMEOUT 10)
 
+  add_chess_test(test_search ${TESTS_DIR}/test_search.cpp
+      ${SRC}/create_state.cpp ${SRC}/mcts.cpp ${SRC}/predictor.cpp)
+  add_chess_test(search_bench ${TESTS_DIR}/search_bench.cpp
+      ${SRC}/create_state.cpp ${SRC}/mcts.cpp ${SRC}/predictor.cpp)
+  if (TARGET cuda_uint64)
+    set_property(TARGET search_bench PROPERTY CUDA_SEPARABLE_COMPILATION ON)
+    target_compile_definitions(search_bench PRIVATE HAS_CUDA)
+    target_link_libraries(search_bench PRIVATE cuda_uint64)
+  endif()
+  add_test(NAME search_invariants COMMAND test_search)
+  add_test(NAME search_puzzles COMMAND search_bench puzzles
+      ${TESTS_DIR}/puzzles.csv --sims 100 --require-mate1)
+  add_test(NAME search_matches COMMAND search_bench matches
+      ${MAIN_PATH}/tools/elo_smoke_openings.epd --stub hash --pairs 2 --sims 16 --max-plies 8)
+  set_tests_properties(search_invariants search_puzzles search_matches PROPERTIES
+      ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1" TIMEOUT 120)
+
   add_chess_test(test_blind_encoder ${TESTS_DIR}/test_blind_encoder.cpp
       ${SRC}/create_state.cpp)
   add_chess_test(test_blind_predictor ${TESTS_DIR}/test_blind_predictor.cpp

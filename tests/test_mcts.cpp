@@ -35,7 +35,7 @@ int main(int argc, char **argv) {
     REQUIRE(sel->visitCount > 0);
     REQUIRE(root->visitCount > 0);
     REQUIRE(isOneLegalMove(root->position, sel->position));
-    REQUIRE(sel->valueEval != INFINITY);
+    REQUIRE(sel->evaluated && std::isfinite(sel->valueEval));
     delete root;  // frees the whole subtree incl. sel
   }
 
@@ -102,7 +102,7 @@ int main(int argc, char **argv) {
       rejected = true;
     }
     REQUIRE(rejected);
-    REQUIRE(g.requests.empty());
+    REQUIRE(g.requests.empty() && g.pendingHashes.empty());
     REQUIRE(!root.pendingEval);
   }
 

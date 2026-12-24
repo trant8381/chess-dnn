@@ -46,19 +46,31 @@ struct PredictorStatsSnapshot {
   uint64_t graphForwards = 0;
 };
 
-class Predictor {
+// Search only needs asynchronous position evaluation, not weight management.
+class Evaluator {
+public:
+  virtual ~Evaluator() = default;
+  virtual std::shared_ptr<Request> enqueue(Node *node) = 0;
+  virtual size_t maxBatchTarget() const = 0;
+};
+
+class Predictor : public Evaluator {
 public:
   explicit Predictor(const torch::Device &device);
-  ~Predictor();
+  // CPU backend for deterministic evaluators. Use the same FIFO, row
+  // delivery and shutdown as inference, without constructing any networks.
+  using BatchForward = Eval (*)(const std::vector<Node *> &);
+  Predictor(size_t batchSize, BatchForward forward);
+  ~Predictor() override;
 
-  std::shared_ptr<Request> enqueue(Node *node);
+  std::shared_ptr<Request> enqueue(Node *node) override;
   void publishWeights(const DNN &src);
   void loadCheckpoint(const std::string &path);
   DNN &model() {
     return model_;
   } // Offline inspection only; publish to change weights.
   const torch::Device &device() const { return device_; }
-  size_t maxBatchTarget() const { return batchSize_; }
+  size_t maxBatchTarget() const override { return batchSize_; }
   size_t pendingRequestCount() const { return requests_.size(); }
   PredictorStatsSnapshot stats() const;
   void stop(); // Close submissions, drain every accepted request, then join on
@@ -79,6 +91,7 @@ private:
   const bool pipelined_;
   const size_t batchSize_;
   const std::string timelinePath_;
+  const BatchForward forward_ = nullptr;
   Queue<std::shared_ptr<Request>> requests_;
   DNN model_;
   DNN stagedModel_;

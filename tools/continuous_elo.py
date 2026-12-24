@@ -36,12 +36,18 @@ def evaluate(args):
         previous = json.loads(out.read_text())
         last = previous if previous['status'] == 'complete' else previous.get('last_complete')
     number = 0
+    source_path = run / 'checkpoint.pt'
+    if not args.bootstrap and not source_path.exists():
+        print('Waiting for the first training checkpoint before starting Elo matches.', flush=True)
     while not training_exited(run):
+        if not args.bootstrap and not source_path.exists():
+            time.sleep(5)
+            continue
         number += 1
         match = run / 'evaluation' / f'{time.time_ns()}-{number}'
         match.mkdir(parents=True)
         snapshot = match / 'checkpoint.pt'
-        source = run / 'checkpoint.pt'
+        source = source_path
         if not source.exists():
             source = args.bootstrap
         shutil.copyfile(source, snapshot)  # train replaces the published file atomically.
@@ -115,7 +121,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run', type=Path)
     for name in ('fastchess', 'play', 'opponent', 'openings', 'bootstrap'):
-        parser.add_argument(f'--{name}', required=True, type=lambda s: Path(s).resolve(strict=True))
+        parser.add_argument(f'--{name}', required=name != 'bootstrap', type=lambda s: Path(s).resolve(strict=True))
     parser.add_argument('--pairs', type=int, default=8)
     parser.add_argument('--concurrency', type=int, default=2)
     args = parser.parse_args()
@@ -123,4 +129,7 @@ if __name__ == '__main__':
         parser.error('pairs and concurrency must be positive')
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    evaluate(args)
+    try:
+        evaluate(args)
+    except KeyboardInterrupt:
+        pass
