@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <cmath>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -73,11 +74,13 @@ static int findMove(const std::vector<Midnight::Move> &moves,
 // The node reached by playing `move`. The tree is kept as a chain of nodes so
 // the network sees the game history, exactly as in self-play.
 static Node *advance(Node *root, const Midnight::Move &move) {
-  Midnight::Position next(root->position);
+  Midnight::Position next(root->board());
   play(next, move);
 
   for (Node *child : root->children) {
-    if (child->position.hash() == next.hash()) {
+    if (child->moveFromParent == move ||
+        (child->moveFromParent == Midnight::EMPTY_MOVE &&
+         child->board().hash() == next.hash())) {
       return child;
     }
   }
@@ -88,10 +91,12 @@ static Node *advance(Node *root, const Midnight::Move &move) {
 
 // The move that leads from `from` to its child `to`.
 static std::string moveBetween(Node *from, Node *to) {
-  for (const Midnight::Move &move : legalMoves(from->position)) {
-    Midnight::Position next(from->position);
+  if (to->moveFromParent != Midnight::EMPTY_MOVE)
+    return uci(to->moveFromParent);
+  for (const Midnight::Move &move : legalMoves(from->board())) {
+    Midnight::Position next(from->board());
     play(next, move);
-    if (next.hash() == to->position.hash()) {
+    if (next.hash() == to->board().hash()) {
       return uci(move);
     }
   }
@@ -99,9 +104,9 @@ static std::string moveBetween(Node *from, Node *to) {
 }
 
 static void announceResult(Node *root, Midnight::Color human) {
-  const float value = terminalValue(root->position); // side to move's view
+  const float value = terminalValue(root->board()); // side to move's view
   if (value < 0.0f) {
-    const bool humanMated = root->position.turn() == human;
+    const bool humanMated = root->board().turn() == human;
     std::cout << "Checkmate. " << (humanMated ? "The engine wins." : "You win.")
               << std::endl;
   } else {
@@ -163,7 +168,7 @@ static void runUci(GlobalData &g) {
         if (input >> token) {
           if (token != "moves") throw std::invalid_argument("expected moves");
           while (input >> token) {
-            const auto moves = legalMoves(leaf->position);
+            const auto moves = legalMoves(leaf->board());
             const int i = findMove(moves, token);
             if (i < 0 || uci(moves[i]) != token) {
               throw std::invalid_argument("illegal UCI move " + token);
@@ -199,6 +204,7 @@ static void runUci(GlobalData &g) {
           if (move == "?") throw std::runtime_error("could not encode best move");
         }
       }
+      if (root && valid) std::cout << "info nodes " << g.lastEvaluations << '\n';
       std::cout << "bestmove " << move << std::endl;
     } else if (command == "quit") {
       return;
@@ -208,7 +214,7 @@ static void runUci(GlobalData &g) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::cerr << "usage: " << argv[0] << " checkpoint.pt [white|black|--uci]"
+    std::cerr << "usage: " << argv[0] << " checkpoint.pt [white|black|--uci] [--c-puct N] [--prior-temperature N]"
               << std::endl;
     return 1;
   }
@@ -227,6 +233,19 @@ int main(int argc, char **argv) {
     predictor.loadCheckpoint(path);
 
     GlobalData g = GlobalData(device, &predictor);
+    for (int i = 3; i < argc; i += 2) {
+      const std::string_view flag(argv[i]);
+      float *setting = flag == "--c-puct" ? &g.cPuct
+                     : flag == "--prior-temperature" ? &g.priorTemperature : nullptr;
+      if (!setting || i + 1 == argc) throw std::invalid_argument("invalid search option");
+      const std::string_view text(argv[i + 1]);
+      const auto end = text.data() + text.size();
+      const auto result = std::from_chars(text.data(), end, *setting);
+      if (result.ec != std::errc{} || result.ptr != end ||
+          !std::isfinite(*setting) || *setting <= 0) {
+        throw std::invalid_argument("search options require positive finite values");
+      }
+    }
     if (side == "--uci") {
       runUci(g);
       return 0;
@@ -236,15 +255,15 @@ int main(int argc, char **argv) {
     Node *root = tree.get();
 
     while (true) {
-      std::cout << root->position << std::endl;
+      std::cout << root->board() << std::endl;
 
-      if (isTerminal(root->position)) {
+      if (isTerminal(root->board())) {
         announceResult(root, human);
         break;
       }
 
-      if (root->position.turn() == human) {
-        std::vector<Midnight::Move> moves = legalMoves(root->position);
+      if (root->board().turn() == human) {
+        std::vector<Midnight::Move> moves = legalMoves(root->board());
         int index = -1;
 
         while (index < 0) {
@@ -266,7 +285,7 @@ int main(int argc, char **argv) {
             continue;
           }
           if (line == "fen") {
-            std::cout << root->position.fen() << std::endl;
+            std::cout << root->board().fen() << std::endl;
             continue;
           }
 

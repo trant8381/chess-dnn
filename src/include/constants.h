@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 
+constexpr int POLICY_SIZE = 4672;
 constexpr int HISTORY_BOARDS = 4; // model's amount of history positions stored.
 constexpr int INPUT_PLANES =
     HISTORY_BOARDS * 14 +
@@ -15,7 +16,7 @@ constexpr int SIMULATIONS = 800;   // maximum new leaf evaluations per move.
 constexpr float FPU = -0.2f;       // temperature constant for move selection.
 constexpr uint64_t TABLE_SIZE = 1ULL << 25; // size of transposition table.
 constexpr float UNKNOWN = INFINITY;         // unknown value for batchPUCT.
-constexpr uint32_t VL = 2; // virtual visits per unresolved descent.
+constexpr float VL = 2; // virtual loss value for updating statistics.
 constexpr float TEMPERATURE_DECAY = 0.98f; // the exponent for temperature.
 constexpr float DIRICHLET_ALPHA = 0.3;
 constexpr float DIRICHLET_EPSILON = 0.25;

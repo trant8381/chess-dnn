@@ -21,7 +21,7 @@ using namespace std::chrono_literals;
 constexpr size_t slotsCount = 2;
 constexpr int64_t boardsPerPosition = HISTORY_BOARDS * 14;
 constexpr int64_t scalarsPerPosition = INPUT_PLANES - boardsPerPosition;
-constexpr int64_t policySize = 4672;
+constexpr int64_t maxCompactWidth = 256;
 constexpr auto relaxed = std::memory_order_relaxed;
 
 uint64_t us(Clock::duration duration) {
@@ -146,7 +146,9 @@ struct Slot {
         torch::empty({cap, boardsPerPosition}, pinned.dtype(torch::kUInt64));
     hostScalars =
         torch::empty({cap, scalarsPerPosition}, pinned.dtype(torch::kFloat32));
-    hostPolicy = torch::empty({cap, policySize}, pinned.dtype(torch::kFloat32));
+    hostPolicy = torch::empty({cap * POLICY_SIZE}, pinned.dtype(torch::kFloat32));
+    hostIndices = torch::empty({cap * maxCompactWidth}, pinned.dtype(torch::kInt64));
+    indices = torch::empty({cap * maxCompactWidth}, gpu.dtype(torch::kInt64));
     hostValue = torch::empty({cap}, pinned.dtype(torch::kFloat32));
     input = torch::empty({cap, INPUT_PLANES, 8, 8}, gpu.dtype(torch::kFloat32));
     const c10::cuda::CUDAStreamGuard guard(upload);
@@ -158,7 +160,8 @@ struct Slot {
 
   Requests wave;
   torch::Tensor hostBoards, hostScalars, hostPolicy, hostValue;
-  torch::Tensor boards, scalars, input;
+  torch::Tensor boards, scalars, input, hostIndices, indices;
+  int64_t compactWidth = 0; // zero for a mixed or dense batch.
   Event uploadStart, uploadDone, inferenceStart, inferenceDone;
   Event done{cudaEventBlockingSync};
   BatchTiming timing;
@@ -211,6 +214,24 @@ private:
 };
 
 void pack(Slot &slot) {
+  slot.compactWidth = 0;
+  for (const auto &req : slot.wave) {
+    const auto count = req->policyIndices.size();
+    if (count == 0 || count > maxCompactWidth) {
+      slot.compactWidth = 0;
+      break;
+    }
+    slot.compactWidth = std::max(slot.compactWidth, static_cast<int64_t>(count));
+  }
+  if (slot.compactWidth) {
+    auto *row = slot.hostIndices.data_ptr<int64_t>();
+    for (const auto &req : slot.wave) {
+      const auto &indices = req->policyIndices;
+      auto *end = std::copy(indices.begin(), indices.end(), row);
+      std::fill(end, row + slot.compactWidth, int64_t{0});
+      row += slot.compactWidth;
+    }
+  }
   auto *boards = slot.hostBoards.data_ptr<uint64_t>();
   auto *scalars = slot.hostScalars.data_ptr<float>();
   for (const auto &req : slot.wave) {
@@ -222,9 +243,8 @@ void pack(Slot &slot) {
   }
 }
 
-// Results survive slot reuse. Each Eval gets a disjoint row view of ordinary
-// CPU memory, not a view of the DMA buffer or a separate tensor data
-// allocation.
+// Detach from the reusable DMA slot into ordinary CPU memory. A whole
+// batch shares these allocations; the search reads its rows without tensors.
 torch::Tensor detach(const torch::Tensor &pinned, int64_t count) {
   auto source = pinned.narrow(0, 0, count);
   auto owned = torch::empty(source.sizes(),
@@ -252,8 +272,11 @@ void Predictor::runCuda() {
   const char *graphSetting = std::getenv("PREDICTOR_CUDA_GRAPH");
   const bool graphEnabled =
       graphSetting && std::string_view(graphSetting) == "1";
-  // Capture one fixed shape per slot, whose buffers keep the same addresses.
-  // A partial batch remains eager rather than doing work on padded positions.
+  const char *padSetting = std::getenv("PREDICTOR_GRAPH_PAD");
+  const bool padGraph = padSetting && std::string_view(padSetting) == "1";
+  // A graph always evaluates cap rows. Once a slot has run a full batch,
+  // its unused rows are valid scratch input and its eval-mode rows do not
+  // interact. Only the first n results are ever exposed to callers.
   auto forward = [&](Slot &slot, int64_t n) {
     auto eager = [&] {
       expandStateBatch(n, slot.boards.data_ptr<uint64_t>(),
@@ -261,7 +284,8 @@ void Predictor::runCuda() {
                        slot.input.data_ptr<float>(), modelStream);
       return model_->forward(slot.input.narrow(0, 0, n));
     };
-    if (!graphEnabled || n != cap || slot.fullBatches < 2) {
+    const bool padded = padGraph && slot.captured && n >= (cap + 1) / 2;
+    if (!graphEnabled || (n != cap && !padded) || slot.fullBatches < 2) {
       if (n == cap && slot.fullBatches < 2)
         ++slot.fullBatches;
       return eager();
@@ -284,7 +308,10 @@ void Predictor::runCuda() {
     }
     slot.captured->graph.replay();
     graphForwards_.fetch_add(1, relaxed);
-    return slot.captured->output;
+    const auto &output = slot.captured->output;
+    if (n == cap)
+      return output;
+    return Eval(output.value.narrow(0, 0, n), output.policy.narrow(0, 0, n));
   };
 
   Event epoch;
@@ -339,6 +366,10 @@ void Predictor::runCuda() {
                                            true);
         slot->scalars.narrow(0, 0, n).copy_(slot->hostScalars.narrow(0, 0, n),
                                             true);
+        if (slot->compactWidth) {
+          const auto count = n * slot->compactWidth;
+          slot->indices.narrow(0, 0, count).copy_(slot->hostIndices.narrow(0, 0, count), true);
+        }
         slot->uploadDone.record(copyStream);
         if (trace)
           slot->timing.uploaded = Clock::now();
@@ -382,16 +413,17 @@ void Predictor::runCuda() {
         const auto settle = slot->settle, encode = slot->encode,
                    dispatch = slot->dispatch;
         const auto copyStart = Clock::now();
-        auto values = detach(slot->hostValue, n);
-        auto policies = detach(slot->hostPolicy, n);
+        const bool compact = slot->compactWidth != 0;
+        const auto width = compact ? slot->compactWidth : POLICY_SIZE;
+        auto batch = std::make_shared<const PredictionBatch>(PredictionBatch{
+            detach(slot->hostValue, n),
+            detach(slot->hostPolicy, n * width).view({n, width})});
         const auto copied = Clock::now();
         delivery.swap(slot->wave);
         outstanding.fetch_sub(1, relaxed);
         // No reference to slot below here: staging can refill it now, including
-        // while we create CPU row views and wake up the search threads.
+        // while we publish the detached batch to search threads.
         available.push(slot);
-        auto valueRows = values.unbind(0);
-        auto policyRows = policies.unbind(0);
         if (trace) {
           timeline.batches.push_back(timing);
           if (timeline.requests.capacity() - timeline.requests.size() <
@@ -403,8 +435,7 @@ void Predictor::runCuda() {
             timeline.requests.push_back({timeline.batches.size() - 1,
                                          delivery[i]->enqueuedAt,
                                          Clock::now()});
-          delivery[i]->promise.set_value(
-              Eval(std::move(valueRows[i]), std::move(policyRows[i])));
+          delivery[i]->deliver(batch, i, compact);
         }
         delivery.clear();
         const auto delivered = Clock::now();
@@ -453,8 +484,14 @@ void Predictor::runCuda() {
       slot->uploadDone.waitOn(modelStream);
       slot->inferenceStart.record(modelStream);
       auto output = forward(*slot, n);
+      if (slot->compactWidth) {
+        const auto width = slot->compactWidth;
+        auto indices = slot->indices.narrow(0, 0, n * width).view({n, width});
+        output.policy = output.policy.gather(1, indices);
+      }
       slot->inferenceDone.record(modelStream);
-      slot->hostPolicy.narrow(0, 0, n).copy_(output.policy, true);
+      const auto width = slot->compactWidth ? slot->compactWidth : POLICY_SIZE;
+      slot->hostPolicy.narrow(0, 0, n * width).view({n, width}).copy_(output.policy, true);
       slot->hostValue.narrow(0, 0, n).copy_(output.value.reshape({n}), true);
       slot->done.record(modelStream);
       const auto end = Clock::now();

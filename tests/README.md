@@ -13,69 +13,6 @@ CUDA-specific CTest entries are skipped if no CUDA device is visible.
 | `test_mcts`       | End-to-end `getNextMove` through the predictor: legal temp-0/temp-1 selections, terminal roots, 4-ply pruned self-play |
 | `run_smoke.sh`    | Isolated integration test: checks CLI parsing, training when the final game fills replay, checkpoint/play interoperability, and failure without a checkpoint when no optimizer step runs |
 
-## Search correctness and strength
-
-```bash
-cmake --build build --target test_search search_bench
-ctest --test-dir build -R '^search_' --output-on-failure
-export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-./build/test_search --sweep
-./build/search_bench puzzles tests/puzzles.csv --checkpoint checkpoint.pt
-./build/search_bench matches tools/elo_smoke_openings.epd --pairs 4 --sims 32 --checkpoint checkpoint.pt
-```
-
-**Tier 1.** `test_search` uses deterministic hash logits and values. It tests
-first visits, repeated virtual updates, a forced three-ply mate, real visit
-conservation, transpositions, shuffled completions and a retained terminal
-frontier. It compares a full tree alone and alongside 100 other games through
-the CPU predictor queue with only the forward pass replaced. One real expansion
-counts as one visit; every later visit goes through a child. Terminal visits can
-repeat. Evaluated but unused leaves have zero real visits. Pending hashes are
-unique per game, **not** across games: identical boards can have different
-history planes and must not share results.
-
-**Tier 2.** `sequential.h` is an independent single-threaded PUCT using the same
-legal move order, `C_PUCT`, and node-mean FPU (including the node's own initial
-value, not the unused constant `FPU`). CTest checks every root move's visit
-count on 50 seeded positions at 96 evaluations. `--sweep` adds batches 2–32,
-virtual visits 1–3 and mean vs loss. `same` is top-move agreement; TV is half
-the L1 distance between normalized visit distributions. Only batch 1 is
-required to be exact. Larger-batch drift and strength are measurements, not
-portable thresholds from Go.
-
-A **batch** here is a per-game collection wave, independent of the predictor's
-physical batch cap. Explicit sizes wait for that wave before selecting again;
-the training default pipelines waves. Simulations cap new network evaluations,
-including the root, not terminal backups. A search can finish early if it hits
-the bounded replay limit without needing another evaluation. `evals/move`
-reports actual work, `visited` counts real tree nodes, and `useful/batch` counts
-newly visited evaluated nodes per nonempty wave (not terminal revisits).
-
-**Tier 3.** `puzzles.csv` is a tiny CC0 sample from the [Lichess puzzle
-export](https://database.lichess.org/#puzzles). For a larger test, pass the
-uncompressed export (`zstd -dc lichess_db_puzzle.csv.zst > puzzles.csv`).
-The runner takes the first `--limit` rows per theme (default 100), applies the
-opponent's first UCI move with history, then compares the most-visited move to
-the second UCI move. Any checkmate counts for `mateIn1`. This measures the
-first solution move, not the complete line. Defaults: both `mateIn1` and
-`mateIn2`, null then material then optional frozen checkpoint, 100/400/1600
-simulations, batches 1/32. Narrow with `--theme`, `--sims` and `--batch`.
-`--require-mate1` gates the small fixture. Both bench modes accept `--device gpu`
-for a checkpoint; CPU is the default. No search noise, temperature zero.
-
-**Tier 4.** Supply a frozen checkpoint or `--stub hash|material|null` for a
-harness check. Each unique EPD/FEN opening is played twice, swapping colors.
-Search starts fresh each ply but retains board history. The runner checks a
-batch-32 self-match first, then runs batches 1 and 32 against the independent
-reference at equal budgets, then 2× vs 1× sequential. `--max-plies` defaults
-to 200 (draw at cap). W/D/L and score are for the first side; `pair_SE` uses
-opening pairs, not individual games. The small CTest matches only check wiring.
-For 400 games **per comparison**, use `--pairs 200` and at least 200 distinct
-representative openings. `--require-gain` optionally requires the 2× score's
-one-sided 95% Hoeffding lower bound to exceed 50% (assumes independent opening
-pairs). This is a conservative fixed-sample test, not SPRT. Don't repeatedly
-peek and stop at a favorable score.
-
 ## Blind contract tests
 
 `ctest --test-dir build --output-on-failure -R '^blind_'` runs four suites

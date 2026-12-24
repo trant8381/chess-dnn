@@ -166,7 +166,7 @@ void testFeaturesAndNodeHistory() {
 
   const auto blackTensor = createState(&middle, torch::Device(torch::kCPU));
   checkTensor(blackTensor, "black-to-move createState(Node*)");
-  expectFullPlane(blackTensor, 56, 1.0f, "black turn scalar");
+  expectFullPlane(blackTensor, 56, 0.0f, "black is canonical White");
   near(blackTensor[57][0][0].item<float>(), 0.45f, "black absolute ply scalar");
   for (int plane = 58; plane <= 61; ++plane)
     expectFullPlane(blackTensor, plane, 1.0f, "all castling rights scalar");

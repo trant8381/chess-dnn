@@ -1704,7 +1704,7 @@ public:
            pieces[make_piece<color, KING>()];
   }
 
-  [[nodiscard]] inline Bitboard occupancy() {
+  [[nodiscard]] inline Bitboard occupancy() const {
     return occupancy<WHITE>() | occupancy<BLACK>();
   }
 
@@ -2187,7 +2187,7 @@ template <Color C> Bitboard ooo_blockers_mask() {
 template <Color color, MoveGenerationType move_gen_type = ALL> class MoveList {
 private:
   Stack<Move, 218> move_list{};
-  Position &board_;
+  const Position &board_;
 
   struct SharedData {
     Bitboard us_occupancy, them_occupancy, all;
@@ -2195,7 +2195,7 @@ private:
     Bitboard us_king, them_king;
     Bitboard us_ortho_sliders, us_diag_sliders;
     Bitboard them_ortho_sliders, them_diag_sliders;
-    explicit SharedData(Position &board) {
+    explicit SharedData(const Position &board) {
       us_occupancy = board.occupancy<color>();
       them_occupancy = board.occupancy<~color>();
       all = us_occupancy | them_occupancy;
@@ -2261,7 +2261,7 @@ private:
                               Bitboard capture_mask);
 
 public:
-  explicit MoveList(Position &board);
+  explicit MoveList(const Position &board);
 
   [[nodiscard]] inline auto begin() const { return move_list.begin(); }
   [[nodiscard]] inline auto end() const { return move_list.end(); }
@@ -2616,7 +2616,7 @@ inline void MoveList<color, move_gen_type>::push_non_pinned_pawns(
 }
 
 template <Color color, MoveGenerationType move_gen_type>
-MoveList<color, move_gen_type>::MoveList(Position &board) : board_{board} {
+MoveList<color, move_gen_type>::MoveList(const Position &board) : board_{board} {
 
   const SharedData data(board_);
 

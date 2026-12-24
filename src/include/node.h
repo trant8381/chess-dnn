@@ -2,13 +2,30 @@
 
 #include "move_gen.h"
 #include <cmath>
+#include <optional>
 #include <set>
 
 // one node in the mcts game tree.
 struct Node {
   Node *parent;
   std::set<Node *> children;
-  Midnight::Position position;
+private:
+  // Child positions are only needed if the game or search visits that edge.
+  mutable std::optional<Midnight::Position> position_;
+
+public:
+  const Midnight::Move moveFromParent = Midnight::EMPTY_MOVE;
+
+  const Midnight::Position &board() const {
+    if (!position_) {
+      position_.emplace(parent->board());
+      if (position_->turn() == Midnight::WHITE)
+        position_->play<Midnight::WHITE>(moveFromParent);
+      else
+        position_->play<Midnight::BLACK>(moveFromParent);
+    }
+    return *position_;
+  }
 
   float totalValue = 0;
   uint32_t visitCount = 0;
@@ -17,22 +34,23 @@ struct Node {
   uint32_t batch_visitCount = 0;
   uint32_t batchNum = 0;
 
-  bool evaluated = false;
+  bool initialized = false;
   bool root = false;
 
-  // Legal move generation order breaks PUCT and visit ties, not addresses.
-  uint32_t moveOrder = 0;
-  float valueEval = 0;
+  float valueEval = INFINITY;
   float policyEval = 0;
+  float noisyRootPrior = 0;  // does not change the underlying network prior
   bool pendingEval = false;
+  // A search node's position is immutable. NaN means terminal status has not
+  // been checked; infinity means nonterminal; finite values are exact results.
+  float terminalEval = NAN;
 
   Node(Node *parent, const std::set<Node *> &children,
        const Midnight::Position &position)
-      : parent(parent), children(children), position(position), root(true) {}
+      : parent(parent), children(children), position_(position), root(true) {}
 
-  Node(Node *parent, const std::set<Node *> &children,
-       const Midnight::Position &position, float policy)
-      : parent(parent), children(children), position(position), policyEval(policy) {}
+  Node(Node *parent, Midnight::Move move, float policy)
+      : parent(parent), moveFromParent(move), policyEval(policy) {}
 
   void reinitializeBatch() {
     batch_totalValue = totalValue;

@@ -28,6 +28,19 @@ def stop(signum, _frame):
     raise KeyboardInterrupt(f'signal {signum}')
 
 
+def bootstrap_usable(play, checkpoint):
+    # Version mismatches are permanent. Check once on CPU instead of launching
+    # and failing a new match every time through the evaluator loop.
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES='', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
+    try:
+        result = subprocess.run([str(play), str(checkpoint), '--uci'],
+                                input='uci\nquit\n', text=True, capture_output=True,
+                                env=env, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and 'uciok' in result.stdout.splitlines()
+
+
 def evaluate(args):
     run = args.run.resolve()
     out = run / 'elo.json'
@@ -37,6 +50,9 @@ def evaluate(args):
         last = previous if previous['status'] == 'complete' else previous.get('last_complete')
     number = 0
     source_path = run / 'checkpoint.pt'
+    if args.bootstrap and not source_path.exists() and not bootstrap_usable(args.play, args.bootstrap):
+        print(f'Cannot use evaluator bootstrap {args.bootstrap}; waiting for training weights.', flush=True)
+        args.bootstrap = None
     if not args.bootstrap and not source_path.exists():
         print('Waiting for the first training checkpoint before starting Elo matches.', flush=True)
     while not training_exited(run):

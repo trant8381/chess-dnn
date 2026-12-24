@@ -1,3 +1,6 @@
+#include "checkpoint.h"
+#include "replay_budget.h"
+#include "gradient_probe.h"
 #include "constants.h"
 #include "ctpl.h"
 #include "dnn.h"
@@ -51,6 +54,15 @@ struct Config {
   int parallelGames = PARALLEL_GAMES;
   int simulations = SIMULATIONS; // per-move MCTS search budget
   double learningRate = LEARNING_RATE;
+  float cPuct = 3.0f;
+  float priorTemperature = 5.0f;
+  bool rootNoise = true;
+  bool legalPolicyLoss = true;
+  uint64_t replayDrawsPerPosition = 4;
+  std::string initCheckpoint;
+  int gradientProbeBatches = 0;
+  int maxTrainSteps = 0;  // optional matched optimizer budget for experiments
+  unsigned seed = std::random_device{}();
 };
 
 struct State {
@@ -60,10 +72,12 @@ struct State {
 
 class ReplayBuffer {
 public:
-  explicit ReplayBuffer(size_t capacity) : capacity_(capacity) {}
+  ReplayBuffer(size_t capacity, uint64_t drawsPerPosition)
+      : capacity_(capacity), budget_(drawsPerPosition) {}
 
   void add(std::vector<Sample> &&samples) {
     std::lock_guard<std::mutex> lock(mutex_);
+    budget_.add(samples.size());
     for (Sample &sample : samples) {
       data_.push_back(std::move(sample));
       if (data_.size() > capacity_) {
@@ -80,7 +94,7 @@ public:
   std::vector<Sample> sample(size_t n, std::mt19937_64 &rng) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<Sample> out;
-    if (data_.empty()) {
+    if (data_.empty() || !budget_.charge(n)) {
       return out;
     }
     out.reserve(n);
@@ -91,10 +105,16 @@ public:
     return out;
   }
 
+  std::pair<uint64_t, uint64_t> counts() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {budget_.added(), budget_.drawn()};
+  }
+
 private:
   std::mutex mutex_;
   std::deque<Sample> data_;
   const size_t capacity_;
+  ReplayBudget budget_;
 };
 
 struct SharedWeights {
@@ -184,12 +204,13 @@ static void syncWeights(SharedWeights &shared, Predictor &predictor,
 
 // Evaluation readers must see a complete old or new checkpoint, never a partial write.
 static void saveCheckpoint(DNN &model) {
-  torch::save(model, "checkpoint.tmp.pt");
+  saveNetworkCheckpoint(model, "checkpoint.tmp.pt");
   std::filesystem::rename("checkpoint.tmp.pt", "checkpoint.pt");
 }
 
 static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
-                      const torch::Device device, std::atomic<bool> &stop,
+                      const torch::Device device, const std::atomic<bool> &stop,
+                      const std::atomic<bool> &cancel,
                       TrainingStats &stats,
                       const std::vector<std::unique_ptr<Predictor>>
                           &predictors,
@@ -203,7 +224,7 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
       model->parameters(),
       torch::optim::SGDOptions(cfg.learningRate).momentum(0.9).weight_decay(1e-4));
 
-  std::mt19937_64 rng{std::random_device{}()};
+  std::mt19937_64 rng(cfg.seed);
   int step = 0;
 
   // CSV training log, one row per completed train step plus event markers
@@ -222,21 +243,42 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
             << " lr=" << cfg.learningRate
             << " simulations=" << cfg.simulations
             << " parallel_games=" << cfg.parallelGames
+            << " c_puct=" << cfg.cPuct
+            << " prior_temperature=" << cfg.priorTemperature
+            << " root_noise=" << cfg.rootNoise
+            << " legal_policy_loss=" << cfg.legalPolicyLoss
+            << " replay_draws_per_position=" << cfg.replayDrawsPerPosition
+            << " max_train_steps=" << cfg.maxTrainSteps
+            << " seed=" << cfg.seed
             << " device=" << device.str() << '\n';
     logFile << "step,policy_loss,value_loss,total_loss,grad_norm,"
                "games_completed,games_aborted,draw_rate,"
                "avg_plies_per_game,replay_samples,replay_fill_pct,"
-               "elapsed_s,games_per_s\n";
+               "elapsed_s,games_per_s,total_positions,total_draws\n";
     logFile.flush();
   }
+  std::ofstream gradientLog;
+  if (cfg.gradientProbeBatches) {
+    gradientLog.open("gradient-probe.csv");
+    if (!gradientLog) throw std::runtime_error("cannot open gradient-probe.csv");
+    gradientLog << "step,mode,objective,ce,mse,illegal_mass,value_saturation,"
+                   "policy_trunk,policy_head,value_trunk,value_head,trunk_dot,total_norm\n";
+  }
   bool reportedReady = false;
-  bool triedTraining = false;
+  bool attempted = false;
   int fillTick = 0;
 
-  // The last completed game can be the one that makes the buffer ready.
-  while (!stop.load() ||
-         (!triedTraining && buffer.size() >= cfg.trainMinSamples)) {
+  // After the last game, consume remaining credits if bounded. An unbounded
+  // control cannot be drained; allow its final warmup-crossing batch only.
+  while (!cancel.load() && (!stop.load() || cfg.replayDrawsPerPosition || !attempted)) {
+    const bool finished = stop.load();
+    if (cfg.maxTrainSteps && step >= cfg.maxTrainSteps) {
+      if (finished) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      continue;
+    }
     if (buffer.size() < cfg.trainMinSamples) {
+      if (finished) break;
       if (!reportedReady && logFile) {
         logFile << "# replay buffer filling: " << buffer.size() << "/"
                 << cfg.trainMinSamples << " samples (train waits below this)"
@@ -264,40 +306,27 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
       }
     }
 
-    triedTraining = true;
     std::vector<Sample> batch = buffer.sample(cfg.trainBatchSize, rng);
-    const int64_t n = static_cast<int64_t>(batch.size());
-    if (n == 0) {
+    if (batch.empty()) {
+      if (finished) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
       continue;
     }
 
+    attempted = true;
+    const auto n = static_cast<int64_t>(batch.size());
     std::vector<torch::Tensor> inputs;
     inputs.reserve(n);
-    torch::Tensor values = torch::empty({n});
-    auto valueAcc = values.accessor<float, 1>();
-    for (int64_t i = 0; i < n; i++) {
-      inputs.push_back(expandFeatures(batch[i].input, torch::kCPU));
-      valueAcc[i] = batch[i].value;
+    for (const auto &sample : batch) {
+      inputs.push_back(expandFeatures(sample.input, torch::kCPU));
     }
-
-    Eval out = model->forward(torch::stack(inputs).to(device));
-    torch::Tensor policy = out.policy.reshape({n, -1});
-    torch::Tensor value = out.value.reshape({n});
-
-    // Dense policy target built from the sparse visit shares.
-    torch::Tensor target = torch::zeros({n, policy.size(1)});
-    auto targetAcc = target.accessor<float, 2>();
-    for (int64_t i = 0; i < n; i++) {
-      for (const std::pair<int, float> &entry : batch[i].policy) {
-        targetAcc[i][entry.first] = entry.second;
-      }
-    }
-
-    torch::Tensor logProb = POLICY_IS_LOGITS
-                                ? torch::log_softmax(policy, 1)
-                                : torch::log(policy.clamp_min(1e-8));
-    torch::Tensor policyLoss = -(target.to(device) * logProb).sum(1).mean();
-    torch::Tensor valueLoss = torch::mse_loss(value, values.to(device));
+    auto input = torch::stack(inputs).to(device);
+    const auto targets = makeTrainingTargets(batch, device);
+    Eval out = model->forward(input);
+    const auto policy = out.policy.reshape({n, POLICY_SIZE});
+    const auto value = out.value.reshape({n});
+    auto policyLoss = policyCrossEntropy(policy, targets, cfg.legalPolicyLoss);
+    auto valueLoss = torch::mse_loss(value, targets.value);
     torch::Tensor loss = policyLoss + valueLoss;
 
     if (!std::isfinite(loss.item<float>())) {
@@ -305,6 +334,13 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
       continue;
     }
 
+    if (step < cfg.gradientProbeBatches) {
+      probeGradients(model, out, targets, step + 1, "train", gradientLog);
+      model->eval();
+      probeGradients(model, model->forward(input), targets, step + 1, "eval", gradientLog);
+      model->train();
+      gradientLog.flush();
+    }
     optimizer.zero_grad();
     loss.backward();
     const double gradNorm =
@@ -314,6 +350,7 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
       optimizer.zero_grad();
       continue;
     }
+    if (cancel.load()) break;
     optimizer.step();
     step++;
 
@@ -327,6 +364,7 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
           std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                         runStart)
               .count();
+      const auto [added, drawn] = buffer.counts();
       logFile << step << ',' << policyLoss.item<float>() << ','
               << valueLoss.item<float>() << ',' << loss.item<float>() << ','
               << gradNorm << ',' << gc << ','
@@ -335,7 +373,7 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
               << (100.0 * static_cast<double>(buffer.size()) /
                   static_cast<double>(cfg.replayCapacity))
               << ',' << elapsed << ',' << (elapsed > 0 ? gc / elapsed : 0.0)
-              << '\n';
+              << ',' << added << ',' << drawn << '\n';
       logFile.flush();
     }
 
@@ -353,7 +391,7 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
         reportPredictorStats(logFile, predictors, elapsed);
       }
     }
-    if (step % TRAIN_CHECKPOINT_EVERY == 0) {
+    if (!cancel.load() && step % TRAIN_CHECKPOINT_EVERY == 0) {
       saveCheckpoint(model);
       if (logFile) {
         logFile << "# checkpoint.pt saved at step " << step << '\n';
@@ -361,6 +399,11 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
       }
     }
 
+  }
+
+  if (cancel.load()) {
+    if (logFile) logFile << "# training cancelled; final checkpoint not written\n";
+    return;
   }
 
   if (logFile) {
@@ -400,10 +443,14 @@ static void trainLoop(ReplayBuffer &buffer, SharedWeights &shared,
 }
 
 static void playGame(Predictor &predictor, ReplayBuffer &buffer,
-                     TrainingStats &stats, int simulations,
+                     TrainingStats &stats, const Config &cfg, std::mt19937_64 &rng,
                      const std::atomic<bool> &cancelGames) {
   GlobalData g(predictor.device(), &predictor);
-  g.simulations = simulations;
+  g.simulations = cfg.simulations;
+  g.cPuct = cfg.cPuct;
+  g.priorTemperature = cfg.priorTemperature;
+  g.rootNoise = cfg.rootNoise;
+  g.gameRng = &rng;
   auto tree = std::make_unique<Node>(nullptr, std::set<Node *>{},
                                      Midnight::Position(Midnight::START_FEN));
   Node *root = tree.get();
@@ -411,7 +458,7 @@ static void playGame(Predictor &predictor, ReplayBuffer &buffer,
   float temperature = 1.0f;
   std::vector<Sample> samples; // one per ply, in game order
 
-  while (!isTerminal(root->position)) {
+  while (!isTerminal(root->board())) {
     if (cancelGames.load()) return;
     Node *selected = getNextMove(root, temperature, g);
     if (selected == nullptr) {
@@ -427,8 +474,8 @@ static void playGame(Predictor &predictor, ReplayBuffer &buffer,
     temperature *= TEMPERATURE_DECAY;
   }
 
-  if (isTerminal(root->position)) {
-    const float z = terminalValue(root->position);
+  if (isTerminal(root->board())) {
+    const float z = terminalValue(root->board());
     stats.gamesCompleted.fetch_add(1);
     stats.pliesPlayed.fetch_add(static_cast<int64_t>(samples.size()));
     if (z == 0.0f) {
@@ -458,9 +505,13 @@ static void selfPlayWorker(ReplayBuffer &buffer, SharedWeights &shared,
                            Predictor &predictor, TrainingStats &stats,
                            const Config &cfg) {
   int version = -1;
-  while (!cancelGames.load() && gamesStarted.fetch_add(1) < cfg.totalGames) {
+  while (!cancelGames.load()) {
+    const int game = gamesStarted.fetch_add(1);
+    if (game >= cfg.totalGames) break;
+    std::seed_seq seeds{cfg.seed, static_cast<unsigned>(game)};
+    std::mt19937_64 rng(seeds);
     syncWeights(shared, predictor, version);
-    playGame(predictor, buffer, stats, cfg.simulations, cancelGames);
+    playGame(predictor, buffer, stats, cfg, rng, cancelGames);
   }
 }
 
@@ -472,6 +523,12 @@ static void parsePositive(std::string_view flag, std::string_view text, T &value
       !std::isfinite(static_cast<double>(value))) {
     throw std::invalid_argument(std::string(flag) + " expects a positive number");
   }
+}
+
+static bool parseToggle(std::string_view value) {
+  if (value == "1") return true;
+  if (value == "0") return false;
+  throw std::invalid_argument("boolean flags expect 0 or 1");
 }
 
 static Config parseConfig(int argc, char **argv) {
@@ -487,6 +544,18 @@ static Config parseConfig(int argc, char **argv) {
     else if (flag == "--train-batch") parsePositive(flag, value, cfg.trainBatchSize);
     else if (flag == "--replay-capacity") parsePositive(flag, value, cfg.replayCapacity);
     else if (flag == "--lr") parsePositive(flag, value, cfg.learningRate);
+    else if (flag == "--c-puct") parsePositive(flag, value, cfg.cPuct);
+    else if (flag == "--prior-temperature") parsePositive(flag, value, cfg.priorTemperature);
+    else if (flag == "--root-noise") cfg.rootNoise = parseToggle(value);
+    else if (flag == "--legal-policy-loss") cfg.legalPolicyLoss = parseToggle(value);
+    else if (flag == "--replay-draws-per-position") {
+      cfg.replayDrawsPerPosition = 0;
+      if (value != "0") parsePositive(flag, value, cfg.replayDrawsPerPosition);
+    }
+    else if (flag == "--init-checkpoint") cfg.initCheckpoint = value;
+    else if (flag == "--gradient-probe-batches") parsePositive(flag, value, cfg.gradientProbeBatches);
+    else if (flag == "--max-train-steps") parsePositive(flag, value, cfg.maxTrainSteps);
+    else if (flag == "--seed") parsePositive(flag, value, cfg.seed);
     else throw std::invalid_argument("Unknown option: " + std::string(flag));
   }
   if (cfg.trainMinSamples > cfg.replayCapacity) {
@@ -509,7 +578,10 @@ int main(int argc, char **argv) {
   if (argc > 1 && std::string(argv[1]) == "--help") {
     std::cout << "usage: train [--total-games N] [--par-games N]"
                  " [--simulations N] [--min-samples N] [--train-batch N]"
-                 " [--replay-capacity N] [--lr 1e-3]\n";
+                 " [--replay-capacity N] [--lr 1e-3]\n"
+                 " [--c-puct 3] [--prior-temperature 5] [--root-noise 1]"
+                 " [--legal-policy-loss 1] [--replay-draws-per-position 4 (0=unlimited)]\n"
+                 " [--init-checkpoint FILE] [--seed N] [--gradient-probe-batches N] [--max-train-steps N]\n";
     return 0;
   }
 
@@ -521,9 +593,15 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  ReplayBuffer buffer(cfg.replayCapacity);
+  torch::manual_seed(cfg.seed);
+  ReplayBuffer buffer(cfg.replayCapacity, cfg.replayDrawsPerPosition);
   SharedWeights shared;
-  // torch::load(shared.model, "checkpoint.pt");
+  try {
+    if (!cfg.initCheckpoint.empty()) loadNetworkCheckpoint(shared.model, cfg.initCheckpoint);
+  } catch (const std::exception &error) {
+    std::cerr << "cannot initialize weights: " << error.what() << '\n';
+    return 1;
+  }
 
   std::atomic<bool> stopTraining{false};
   std::atomic<bool> cancelGames{false};
@@ -553,7 +631,7 @@ int main(int argc, char **argv) {
 
   std::future<void> trainer = std::async(std::launch::async, [&] {
     try {
-      trainLoop(buffer, shared, trainDevice, stopTraining, stats, predictors,
+      trainLoop(buffer, shared, trainDevice, stopTraining, cancelGames, stats, predictors,
                 cfg);
     } catch (...) {
       cancelGames = true;
@@ -581,6 +659,7 @@ int main(int argc, char **argv) {
       game.get();
     }
   } catch (...) {
+    cancelGames = true;
     error = std::current_exception();
   }
 

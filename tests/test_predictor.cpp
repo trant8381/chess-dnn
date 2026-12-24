@@ -1,7 +1,9 @@
+#include "checkpoint.h"
 // Predictor queue: eval delivery, tensor shapes, correctness against a
 // direct forward on the same weights, weight publishing, thread contention
 // and stop() drain semantics. Runs on CPU and GPU (argv: cpu / gpu).
 #include "test_util.h"
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <future>
@@ -100,7 +102,7 @@ int main(int argc, char **argv) {
   REQUIRE(predictor.pendingRequestCount() <= nNodes);
   std::vector<Eval> evals;
   for (auto &r : reqs)
-    evals.push_back(r->future.get());
+    evals.push_back(r->future.get().asEval());
   REQUIRE_EQ(evals.size(), nNodes);
   for (size_t i = 0; i < evals.size(); i++) {
     REQUIRE(evals[i].value.device() == torch::kCPU);
@@ -122,11 +124,52 @@ int main(int argc, char **argv) {
     REQUIRE(pr.allclose(pg, 1e-2, 1e-3));
   }
 
+  // A compact wave, then a mixed wave, must match the corresponding dense
+  // logits in caller order. Retain the first result across slot reuse.
+  {
+    const std::vector<int64_t> indices{POLICY_SIZE - 1, 3, 0, 3};
+    const auto expected = evals[0].policy.index_select(0, torch::tensor(indices));
+    const auto compact = predictor.enqueue(nodes[0], indices)->future.get();
+    auto shortRow = predictor.enqueue(nodes[0], {3});
+    auto longRow = predictor.enqueue(nodes[0], indices);
+    REQUIRE(shortRow->future.get().asEval().policy.allclose(expected.narrow(0, 1, 1), 1e-2, 1e-3));
+    REQUIRE(longRow->future.get().asEval().policy.allclose(expected, 1e-2, 1e-3));
+    auto selected = predictor.enqueue(nodes[0], indices);
+    auto dense = predictor.enqueue(nodes[0]);
+    REQUIRE(selected->future.get().asEval().policy.allclose(expected, 1e-2, 1e-3));
+    REQUIRE(dense->future.get().asEval().policy.allclose(evals[0].policy, 1e-2, 1e-3));
+    REQUIRE_EQ(compact.policy().size(), indices.size());
+    for (size_t i = 0; i < indices.size(); ++i)
+      REQUIRE(std::fabs(compact.policy()[i] - expected[i].item<float>()) < 1e-3);
+    REQUIRE(std::fabs(compact.value() - evals[0].value.item<float>()) < 1e-3);
+  }
+
+  // With graph padding enabled, warm both slots at full size, then submit
+  // a partial wave. Padding must neither expose stale rows nor lose logits.
+  const char *pad = std::getenv("PREDICTOR_GRAPH_PAD");
+  const char *graph = std::getenv("PREDICTOR_CUDA_GRAPH");
+  const auto cap = predictor.maxBatchTarget();
+  if (predictor.stats().pipelined && pad && std::string_view(pad) == "1" &&
+      graph && std::string_view(graph) == "1" && cap == 2) {
+    const std::vector<int64_t> indices{3, 1};
+    std::vector<std::shared_ptr<Request>> warm;
+    for (size_t i = 0; i < 12 * cap; ++i)
+      warm.push_back(predictor.enqueue(nodes[i % nNodes], indices));
+    for (const auto &request : warm)
+      request->future.get();
+    const auto before = predictor.stats().graphForwards;
+    REQUIRE(before >= 2);
+    const auto expected = evals[0].policy.index_select(0, torch::tensor(indices));
+    const auto partial = predictor.enqueue(nodes[0], indices)->future.get().asEval();
+    REQUIRE(partial.policy.allclose(expected, 1e-2, 1e-3));
+    REQUIRE_EQ(predictor.stats().graphForwards, before + 1);
+  }
+
   // 3) publishWeights changes inference results
   {
     Predictor p2(dev);
     Node *n = nodes[0];
-    Eval before = p2.enqueue(n)->future.get();
+    Eval before = p2.enqueue(n)->future.get().asEval();
     const auto oldValue = before.value.clone();
     const auto oldPolicy = before.policy.clone();
     DNN other;
@@ -136,7 +179,7 @@ int main(int argc, char **argv) {
         param.zero_();
     }
     p2.publishWeights(other);
-    Eval after = p2.enqueue(n)->future.get();
+    Eval after = p2.enqueue(n)->future.get().asEval();
     REQUIRE(!before.policy.allclose(after.policy, 1e-6, 1e-8));
     REQUIRE_EQ(after.value.item<float>(), 0.0f);
     REQUIRE_EQ(after.policy.abs().sum().item<float>(), 0.0f);
@@ -147,11 +190,30 @@ int main(int argc, char **argv) {
          std::to_string(
              std::chrono::steady_clock::now().time_since_epoch().count()) +
          ".pt");
-    torch::save(refModel, checkpoint.string());
+    saveNetworkCheckpoint(refModel, checkpoint.string());
     p2.loadCheckpoint(checkpoint.string());
-    std::filesystem::remove(checkpoint);
-    const auto loaded = p2.enqueue(n)->future.get();
+    const auto loaded = p2.enqueue(n)->future.get().asEval();
     REQUIRE(loaded.policy.allclose(evals[0].policy, 1e-2, 1e-3));
+    const auto rejectsCheckpoint = [&] {
+      try {
+        p2.loadCheckpoint(checkpoint.string());
+      } catch (const std::runtime_error &error) {
+        return std::string(error.what()).find("v3 side-to-move weights required") != std::string::npos;
+      }
+      return false;
+    };
+    torch::save(refModel, checkpoint.string());  // Untagged v1 archive.
+    REQUIRE(rejectsCheckpoint());
+    {
+      torch::serialize::OutputArchive old;
+      torch::serialize::OutputArchive weights(old.compilation_unit());
+      refModel->save(weights);
+      old.write("weights", weights);
+      old.write("policy_encoding_version", torch::tensor(int64_t{2}), true);
+      old.save_to(checkpoint.string());
+    }
+    REQUIRE(rejectsCheckpoint());
+    std::filesystem::remove(checkpoint);
     // The first batch survives both slot reuse and later model updates.
     REQUIRE(before.value.equal(oldValue));
     REQUIRE(before.policy.equal(oldPolicy));
@@ -176,7 +238,7 @@ int main(int argc, char **argv) {
       th.join();
     REQUIRE_EQ(reqs2.size(), 8UL * nNodes);
     for (auto &r : reqs2) {
-      Eval e = r->future.get();
+      Eval e = r->future.get().asEval();
       REQUIRE(std::isfinite(e.value.item<float>()));
       REQUIRE(e.policy.sizes() == torch::IntArrayRef({4672}));
     }
@@ -194,7 +256,7 @@ int main(int argc, char **argv) {
     for (auto &r : reqs3) {
       std::future_status st = r->future.wait_for(std::chrono::seconds(5));
       REQUIRE(st == std::future_status::ready);
-      REQUIRE(std::isfinite(r->future.get().value.item<float>()));
+      REQUIRE(std::isfinite(r->future.get().asEval().value.item<float>()));
     }
     REQUIRE_EQ(p3.pendingRequestCount(), 0UL);
     bool rejected = false;
@@ -217,7 +279,7 @@ int main(int argc, char **argv) {
         pending.push_back(predictor.enqueue(nodes[0]));
       std::vector<Eval> results;
       for (const auto &r : pending)
-        results.push_back(r->future.get());
+        results.push_back(r->future.get().asEval());
       return results;
     };
     const auto before = fullWaves();

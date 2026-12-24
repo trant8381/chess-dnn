@@ -9,37 +9,51 @@ std::array<Position, HISTORY_BOARDS> constructHistory(Node *node) {
   History history;
   const Position start(START_FEN);
   for (Position &board : history) {
-    board = node ? node->position : start;
+    board = node ? node->board() : start;
     node = node ? node->parent : nullptr;
   }
   return history;
 }
 
-static void encodeBoard(const Position &board, uint64_t *planes) {
-  for (int color = 0; color < 2; ++color) {
-    std::copy_n(board.pieces.data() + color * 8, 6, planes + color * 6);
+static void encodeBoard(const Position &board, bool flip, uint64_t *planes) {
+  if (flip) {
+    // One byte per rank (a1 is the low bit). Reverse the rank bytes, not
+    // the bits within each rank, so files and castling sides stay fixed.
+    // The compiler lowers this to a native byte-swap instruction.
+    for (int piece = 0; piece < 6; ++piece) {
+      planes[piece] = __builtin_bswap64(board.pieces[BLACK * 8 + piece]);
+      planes[6 + piece] = __builtin_bswap64(board.pieces[WHITE * 8 + piece]);
+    }
+  } else {
+    std::copy_n(board.pieces.data() + WHITE * 8, 6, planes);
+    std::copy_n(board.pieces.data() + BLACK * 8, 6, planes + 6);
   }
   constexpr auto full = std::numeric_limits<uint64_t>::max();
   planes[12] = board.has_repetition(Position::TWO_FOLD) ? full : 0;
   planes[13] = board.has_repetition(Position::THREE_FOLD) ? full : 0;
 }
 
-static std::array<float, 7> encodeScalars(const Position &board) {
-  return {static_cast<float>(board.turn()),
-          board.moves() / 100.0f,
-          static_cast<float>(board.king_and_oo_rook_not_moved<WHITE>()),
-          static_cast<float>(board.king_and_ooo_rook_not_moved<WHITE>()),
-          static_cast<float>(board.king_and_oo_rook_not_moved<BLACK>()),
-          static_cast<float>(board.king_and_ooo_rook_not_moved<BLACK>()),
+static std::array<float, 7> encodeScalars(const Position &board, bool flip) {
+  const float whiteShort = board.king_and_oo_rook_not_moved<WHITE>();
+  const float whiteLong = board.king_and_ooo_rook_not_moved<WHITE>();
+  const float blackShort = board.king_and_oo_rook_not_moved<BLACK>();
+  const float blackLong = board.king_and_ooo_rook_not_moved<BLACK>();
+  // The first plane is reserved (the player to move is always canonical White).
+  return {0.0f, board.moves() / 100.0f,
+          flip ? blackShort : whiteShort, flip ? blackLong : whiteLong,
+          flip ? whiteShort : blackShort, flip ? whiteLong : blackLong,
           board.fifty_move_rule() / 100.0f};
 }
 
 StateFeatures encodeFeatures(const Node *node) {
   static const Position start(START_FEN);
+  const Position &current = node ? node->board() : start;
+  const bool flip = current.turn() == BLACK;
   StateFeatures features;
-  features.scalars = encodeScalars(node ? node->position : start);
+  features.scalars = encodeScalars(current, flip);
   for (int i = 0; i < HISTORY_BOARDS; ++i) {
-    encodeBoard(node ? node->position : start,
+    // All history uses the current player's perspective, not each past turn.
+    encodeBoard(node ? node->board() : start, flip,
                 features.bitboards.data() + i * 14);
     node = node ? node->parent : nullptr;
   }
@@ -69,9 +83,10 @@ torch::Tensor createState(const Node *node, const torch::Device &device) {
 
 torch::Tensor createState(const History &boards, const torch::Device &device) {
   StateFeatures features;
-  features.scalars = encodeScalars(boards[0]);
+  const bool flip = boards[0].turn() == BLACK;
+  features.scalars = encodeScalars(boards[0], flip);
   for (int i = 0; i < HISTORY_BOARDS; ++i) {
-    encodeBoard(boards[i], features.bitboards.data() + i * 14);
+    encodeBoard(boards[i], flip, features.bitboards.data() + i * 14);
   }
   return expandFeatures(features, device);
 }

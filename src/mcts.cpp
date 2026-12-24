@@ -1,4 +1,4 @@
-#include "mcts_internal.h"
+#include "mcts.h"
 #include "constants.h"
 #include "create_state.h"
 #include "dnn.h"
@@ -17,6 +17,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+// "N" in the paper: maximum number of tree descents used by one collect epoch.
+static constexpr int MAX_DESCENTS = 500;
 
 #ifndef MAX_IN_FLIGHT_WAVES
 // Pipelining depth: how many evaluation waves one game may have outstanding
@@ -58,7 +61,7 @@ Statistics getTreeStats(Node *node, bool isBatch, GlobalData &g) {
 }
 
 // creates a vector of Move with some hacks to get aorund templates.
-std::vector<Midnight::Move> createMovelistVec(Midnight::Position board) {
+std::vector<Midnight::Move> createMovelistVec(const Midnight::Position &board) {
   // Copy the moves while the MoveList is still alive. It keeps its moves
   // inside the object, so pointers taken from it dangle once the block that
   // declares it ends (the previous version read them after that point).
@@ -79,7 +82,7 @@ void playMove(Midnight::Position &board, const Midnight::Move move) {
 }
 
 // checks whether the position has insufficient material.
-bool insufficientMaterial(Midnight::Position &board) {
+bool insufficientMaterial(const Midnight::Position &board) {
   for (Midnight::PieceType pieceType :
        {Midnight::PAWN, Midnight::ROOK, Midnight::QUEEN}) {
     for (Midnight::Color color : {Midnight::WHITE, Midnight::BLACK}) {
@@ -116,7 +119,7 @@ bool insufficientMaterial(Midnight::Position &board) {
 }
 
 // check if the board state is terminal
-bool isTerminal(Midnight::Position &board) {
+bool isTerminal(const Midnight::Position &board) {
   std::vector<Midnight::Move> movelist = createMovelistVec(board);
 
   if (movelist.size() == 0 ||
@@ -131,7 +134,7 @@ bool isTerminal(Midnight::Position &board) {
 }
 
 // returns the board state's terminal value if board is terminal.
-float terminalValue(Midnight::Position &board) {
+float terminalValue(const Midnight::Position &board) {
   uint64_t whiteKingBoard = board.pieces[Midnight::WHITE_KING];
   uint64_t blackKingBoard = board.pieces[Midnight::BLACK_KING];
 
@@ -164,11 +167,14 @@ float terminalValue(Midnight::Position &board) {
 static const int KDX[8] = {1, 2, 2, 1, -1, -2, -2, -1};
 static const int KDY[8] = {2, 1, -1, -2, -2, -1, 1, 2};
 
-int policyIndex(Position &board, Move move) {
+int policyIndex(const Position &board, Move move) {
   Piece piece = board.piece_at(move.from());
   PieceType pieceType = static_cast<PieceType>(piece % 8);
-  int diffx = move.to() % 8 - move.from() % 8;
-  int diffy = move.to() / 8 - move.from() / 8;
+  const int rankMask = board.turn() == BLACK ? 56 : 0;
+  const int from = move.from() ^ rankMask;
+  const int to = move.to() ^ rankMask;
+  const int diffx = to % 8 - from % 8;
+  const int diffy = to / 8 - from / 8;
   int moveType = 0;
 
   if (pieceType == KNIGHT) {
@@ -187,13 +193,13 @@ int policyIndex(Position &board, Move move) {
                          : diffy > 0 ? 1
                                      : 2);
     if (move.is_promotion() && ((move.type() & 0b0111) != PR_QUEEN)) {
-      moveType = 64 + (move.type() & 0b0011) * 3 + direction - 3;
+      moveType = 64 + (move.type() & 0b0011) * 3 + (direction % 3);
     } else {
-      moveType = direction * 7 + distance;
+      moveType = (direction % 8) * 7 + distance;
     }
   }
 
-  return move.from() * 73 + moveType;
+  return from * 73 + moveType;
 }
 
 static void backup(Node *node, float value, bool batchMode, GlobalData &g) {
@@ -202,48 +208,71 @@ static void backup(Node *node, float value, bool batchMode, GlobalData &g) {
   *s.visitCount += 1;
 }
 
-static void virtualVisit(Node *node, float fallbackMean, GlobalData &g) {
+static void virtualMean(Node *node, float fallbackMean, GlobalData &g) {
   Statistics s = getTreeStats(node, true, g);
   float mean = *s.visitCount > 0 ? *s.totalValue / *s.visitCount : fallbackMean;
-  // The child stores its opponent's loss as a win for the side to move.
-  *s.totalValue += g.virtualVisits * (g.virtualLoss ? 1.0f : mean);
-  *s.visitCount += g.virtualVisits;
+  *s.totalValue += VL * mean;
+  *s.visitCount += VL;
+}
+
+static void mixRootPriors(Node *root, GlobalData &g) {
+  if (!g.rootNoise || root->children.empty()) return;
+  std::gamma_distribution<double> gamma(DIRICHLET_ALPHA, 1.0);
+  double sum = 0;
+  std::vector<double> noise;
+  noise.reserve(root->children.size());
+  for (size_t i = 0; i < root->children.size(); ++i) {
+    noise.push_back(gamma(*g.gameRng));
+    sum += noise.back();
+  }
+  size_t i = 0;
+  for (Node *child : root->children) {
+    const double draw = sum > 0 ? noise[i] / sum : 1.0 / noise.size();
+    child->noisyRootPrior = (1 - DIRICHLET_EPSILON) * child->policyEval +
+                            DIRICHLET_EPSILON * draw;
+    ++i;
+  }
 }
 
 float batchPUCT(Node *node, bool batchMode, GlobalData &g,
-                float ownMean) {
-  if (isTerminal(node->position)) {
-    float value = terminalValue(node->position);
-    backup(node, value, batchMode, g);
-    return value;
+                float ownMean = 0.0f, bool atRoot = true) {
+  if (std::isnan(node->terminalEval)) {
+    node->terminalEval = isTerminal(node->board())
+        ? terminalValue(node->board()) : INFINITY;
+  }
+  if (node->terminalEval != INFINITY) {
+    backup(node, node->terminalEval, batchMode, g);
+    return node->terminalEval;
   }
 
   Statistics stats = getTreeStats(node, batchMode, g);
 
   // A node is part of a tree once that tree has recorded a visit for it and it
   // has been evaluated.
-  bool inTree = *stats.visitCount > 0 && node->evaluated;
+  bool inTree = *stats.visitCount > 0 && node->valueEval != INFINITY;
 
   if (!inTree) {
-    if (!node->evaluated) {
+    if (node->valueEval == INFINITY) {
       // Not evaluated by the network yet.
       if (batchMode) {
-        // Different paths can transpose. Defer the second path, don't reuse
-        // the first result: the network also sees history and move clocks.
-        if (!node->pendingEval &&
-            g.pendingHashes.insert(node->position.hash()).second) {
+        if (!node->pendingEval) {
           // Arbitrarily push into the central inference queue; the predictor
           // decides the grouping together with other games' requests.
           auto &slot = g.requests.emplace_back();
           try {
-            slot = g.predictor->enqueue(node);
+            auto moves = createMovelistVec(node->board());
+            std::vector<int64_t> indices;
+            indices.reserve(moves.size());
+            for (auto move : moves)
+              indices.push_back(policyIndex(node->board(), move));
+            slot = g.predictor->enqueue(node, std::move(indices), std::move(moves));
           } catch (...) {
             g.requests.pop_back();
             throw;
           }
           node->pendingEval = true;
         }
-        virtualVisit(node, ownMean, g);
+        virtualMean(node, ownMean, g);
       }
       return UNKNOWN;
     }
@@ -251,7 +280,7 @@ float batchPUCT(Node *node, bool batchMode, GlobalData &g,
     // Already evaluated (its children exist) but this tree has not counted it
     // yet: attach it and return its value.
     if (!batchMode) {
-      ++g.stats.useful;
+      node->initialized = true;
     }
     backup(node, node->valueEval, batchMode, g);
     return node->valueEval;
@@ -274,11 +303,12 @@ float batchPUCT(Node *node, bool batchMode, GlobalData &g,
       q = -(*childStats.totalValue / *childStats.visitCount);
     }
 
-    float bandit = q + C_PUCT * childNode->policyEval * sqrtf(nodeVisits) /
+    const float prior = atRoot && g.rootNoise ? childNode->noisyRootPrior
+                                              : childNode->policyEval;
+    float bandit = q + g.cPuct * prior * sqrtf(nodeVisits) /
                            (1.0f + *childStats.visitCount);
 
-    if (bandit > bestScore || (bandit == bestScore && selected &&
-                               childNode->moveOrder < selected->moveOrder)) {
+    if (bandit > bestScore) {
       bestScore = bandit;
       bestQ = q;
       selected = childNode;
@@ -288,18 +318,18 @@ float batchPUCT(Node *node, bool batchMode, GlobalData &g,
   if (selected == nullptr) {
     // Either the node has no children, or every bandit score was NaN.
     std::ostringstream msg;
-    msg << "batchPUCT: no move can be selected at " << node->position.fen()
+    msg << "batchPUCT: no move can be selected at " << node->board().fen()
         << " (children=" << node->children.size() << ", visits=" << nodeVisits
         << ", mean=" << fpu << ", valueEval=" << node->valueEval
         << ", batchMode=" << batchMode << ")";
     throw std::runtime_error(msg.str());
   }
 
-  float res = batchPUCT(selected, batchMode, g, -bestQ);
+  float res = batchPUCT(selected, batchMode, g, -bestQ, false);
 
   if (res == UNKNOWN) {
     if (batchMode) {
-      virtualVisit(node, ownMean, g);
+      virtualMean(node, ownMean, g);
     }
     return UNKNOWN;
   }
@@ -322,20 +352,14 @@ int collect(Node *root, GlobalData &g, int quota) {
        i++) {
     batchPUCT(root, true, g);
     descents++;
-    if (root->pendingEval) break; // no other leaf is reachable yet
   }
   return descents;
 }
 
-// A speculative evaluation is not a visit until real PUCT reaches it.
-// Stop at the first unknown leaf, or after a bounded run of cached/terminal
-// descents. In the latter case there is no request to schedule.
-static bool replay(Node *root, GlobalData &g) {
-  for (int i = 0; i < MAX_DESCENTS; i++) {
-    if (batchPUCT(root, false, g) == UNKNOWN) return true;
-    ++g.stats.backups;
+static void recordAvailableDescents(Node *root, GlobalData &g, int count) {
+  for (int i = 0; i < count; ++i) {
+    if (batchPUCT(root, false, g) == UNKNOWN) break;
   }
-  return false;
 }
 
 // Waits for the oldest in-flight wave's evaluations to arrive from the
@@ -343,14 +367,16 @@ static bool replay(Node *root, GlobalData &g) {
 // attaches them to their nodes, removes them from the pending list, then
 // folds the results into the real tree statistics. Only the oldest `n` of
 // `g.requests` is consumed, leaving later waves attached for a later call.
-bool consumeWave(Node *root, GlobalData &g, size_t n) {
+void consumeWave(Node *root, GlobalData &g, size_t n) {
   std::vector<std::shared_ptr<Request>> &requests = g.requests;
   if (n > requests.size()) {
     n = requests.size();
   }
-  if (n == 0) return false;
+  if (n == 0) {
+    return;
+  }
 
-  std::vector<Eval> evals;
+  std::vector<Prediction> evals;
   evals.reserve(n);
   for (size_t i = 0; i < n; i++) {
     evals.push_back(requests[i]->future.get());
@@ -359,15 +385,13 @@ bool consumeWave(Node *root, GlobalData &g, size_t n) {
   for (size_t i = 0; i < n; i++) {
     Node *node = requests[i]->node;
 
-    std::vector<Midnight::Move> moves = createMovelistVec(node->position);
-    const float value = evals[i].value.item<float>();
-    if (!evals[i].policy.device().is_cpu() || evals[i].policy.numel() != 4672)
-      throw std::runtime_error("consume: expected 4672 policy logits on CPU");
-    auto policy = evals[i].policy.accessor<float, 1>();
+    const auto &moves = requests[i]->legalMoves;
+    const float value = evals[i].value();
+    const auto policy = evals[i].policy();
 
-    if (moves.empty() || !std::isfinite(value)) {
+    if (moves.empty() || moves.size() != policy.size() || !std::isfinite(value)) {
       throw std::runtime_error(
-          "consume: unusable network output at " + node->position.fen() +
+          "consume: unusable network output at " + node->board().fen() +
           " (value " + std::to_string(value) + ", " +
           std::to_string(moves.size()) +
           " legal moves). If the weights diverged, check the training loss.");
@@ -376,63 +400,55 @@ bool consumeWave(Node *root, GlobalData &g, size_t n) {
     std::vector<float> priors(moves.size());
     float maxLogit = -INFINITY;
     for (size_t k = 0; k < moves.size(); k++) {
-      priors[k] = policy[policyIndex(node->position, moves[k])];
+      priors[k] = policy[k];
       maxLogit = std::max(maxLogit, priors[k]);
     }
     float sum = 0.0f;
     for (float &p : priors) {
       if (POLICY_IS_LOGITS) {
-        p = std::exp(p - maxLogit);
+        p = std::exp((p - maxLogit) / g.priorTemperature);
       }
       sum += p;
     }
     if (!std::isfinite(sum)) {
       throw std::runtime_error("consume: non-finite policy output at " +
-                               node->position.fen());
+                               node->board().fen());
     }
 
     for (size_t k = 0; k < moves.size(); k++) {
       float prior = sum > 0.0f ? priors[k] / sum : 1.0f / moves.size();
 
-      Midnight::Position newBoard(node->position);
-      playMove(newBoard, moves[k]);
-
-      auto *child = new Node(node, {}, newBoard, prior);
-      child->moveOrder = static_cast<uint32_t>(k);
-      node->children.insert(child);
+      node->children.insert(new Node(node, moves[k], prior));
     }
 
-    node->evaluated = true;
+    if (node == root) mixRootPriors(root, g);
     node->valueEval = value;
-    g.pendingHashes.erase(node->position.hash());
     node->pendingEval = false;
   }
 
   requests.erase(requests.begin(),
                  requests.begin() + static_cast<std::ptrdiff_t>(n));
 
-  return replay(root, g);
+  recordAvailableDescents(root, g, MAX_DESCENTS);
 }
 
 // Picks the move to play from the root visit counts.
-static Node *selectMove(Node *root, float temperature) {
+static Node *selectMove(Node *root, float temperature, GlobalData &g) {
   if (root->children.empty()) {
     return nullptr;
   }
 
   std::vector<Node *> kids(root->children.begin(), root->children.end());
 
-  std::sort(kids.begin(), kids.end(), [](const Node *a, const Node *b) {
-    return a->moveOrder < b->moveOrder;
-  });
   uint32_t maxVisits = 0;
   for (Node *child : kids) {
     maxVisits = std::max(maxVisits, child->visitCount);
   }
 
   if (maxVisits == 0) {
-    return *std::max_element(kids.begin(), kids.end(), [](Node *a, Node *b) {
-      return a->policyEval < b->policyEval;
+    return *std::max_element(kids.begin(), kids.end(), [&g](Node *a, Node *b) {
+      return g.rootNoise ? a->noisyRootPrior < b->noisyRootPrior
+                       : a->policyEval < b->policyEval;
     });
   }
 
@@ -450,7 +466,7 @@ static Node *selectMove(Node *root, float temperature) {
 
   thread_local std::mt19937_64 rng{std::random_device{}()};
   std::discrete_distribution<size_t> dist(weights.begin(), weights.end());
-  return kids[dist(rng)];
+  return kids[dist(g.gameRng ? *g.gameRng : rng)];
 }
 
 Sample makeSample(Node *root) {
@@ -466,14 +482,19 @@ Sample makeSample(Node *root) {
     return sample;
   }
 
-  for (const Midnight::Move &move : createMovelistVec(root->position)) {
-    Midnight::Position next(root->position);
-    playMove(next, move);
-
+  for (const Midnight::Move &move : createMovelistVec(root->board())) {
+    std::optional<uint64_t> nextHash;
     for (Node *child : root->children) {
-      if (child->position.hash() == next.hash()) {
+      if (child->moveFromParent == Midnight::EMPTY_MOVE && !nextHash) {
+        Midnight::Position next(root->board());
+        playMove(next, move);
+        nextHash = next.hash();
+      }
+      if (child->moveFromParent == move ||
+          (child->moveFromParent == Midnight::EMPTY_MOVE &&
+           child->board().hash() == *nextHash)) {
         sample.policy.push_back(
-            {policyIndex(root->position, move),
+            {policyIndex(root->board(), move),
              static_cast<float>(child->visitCount) / total});
         break;
       }
@@ -485,55 +506,64 @@ Sample makeSample(Node *root) {
 
 static Node *searchNextMove(Node *root, float temperature, GlobalData &g) {
   auto &requests = g.requests;
+  g.lastEvaluations = 0;
 
-  g.stats = {};
-  if (g.virtualVisits == 0)
-    throw std::invalid_argument("virtualVisits must be positive");
-  if (isTerminal(root->position)) {
+  if (isTerminal(root->board())) {
     return nullptr;
   }
+
+  mixRootPriors(root, g);  // also applies to a reused subtree
 
   // Split the move's evaluation budget into several waves so the game keeps
   // running its descents for wave k+1 (through virtual means) while wave k is
   // still on the GPU; the central predictor still aggregates all games into
   // large forward passes, so per-game waves are just request groups.
-  const size_t target = g.predictor->maxBatchTarget();
-  const size_t depth = (g.batchSize || target == 1) ? 1 : MAX_IN_FLIGHT_WAVES;
-  const size_t waveQuota = g.batchSize ? g.batchSize : std::min(
-      target, std::max<size_t>(1, static_cast<size_t>(g.simulations) / depth));
+  const size_t waveQuota = std::max<size_t>(
+      1, static_cast<size_t>(g.simulations) / MAX_IN_FLIGHT_WAVES);
 
-  int &evaluations = g.stats.evaluations;
+  int evaluations = 0;
   int virtualDescents = 0;
   std::deque<size_t> waveSizes;
 
-  // On a retained subtree, real PUCT may reach only terminal leaves. No
-  // predictor response would ever trigger those backups, so replay first.
-  bool needsEval = !root->evaluated || replay(root, g);
-  auto consumeOldest = [&] {
-    needsEval = consumeWave(root, g, waveSizes.front());
-    waveSizes.pop_front();
-    if (waveSizes.empty()) virtualDescents = 0;
-  };
-  while (needsEval && evaluations < g.simulations) {
+  while (evaluations < g.simulations) {
+    if (virtualDescents >= MAX_VIRTUAL_DESCENTS && !waveSizes.empty()) {
+      // Stale-value descent window exhausted: attach the oldest wave before
+      // letting the search continue under real values.
+      consumeWave(root, g, waveSizes.front());
+      waveSizes.pop_front();
+      if (waveSizes.empty()) {
+        virtualDescents = 0;
+      }
+      continue;
+    }
+
     g.currBatchNum += 1;
     const size_t remaining = static_cast<size_t>(g.simulations - evaluations);
-    const size_t waveCap = std::min(waveQuota, remaining);
+    const size_t waveCap =
+        std::min({g.predictor->maxBatchTarget(), waveQuota, remaining});
 
     const size_t before = requests.size();
     const int descents = collect(root, g, static_cast<int>(waveCap));
     const size_t n = requests.size() - before;
     if (n == 0) {
       if (waveSizes.empty()) {
-        break;  // frontier fully evaluated: macro-tree complete
+        // A retained root can already have its entire frontier evaluated.
+        // If we have not consumed a wave, its fresh root priors have only
+        // affected shadow counts so far. Record the available real descents.
+        if (evaluations == 0) recordAvailableDescents(root, g, descents);
+        break;
       }
       // No new leaf was reachable: every path is walled by nodes whose eval
       // is still in flight (e.g. the very first wave is just the root).
       // Attach the oldest wave so descents can pass through it, then retry.
-      consumeOldest();
+      consumeWave(root, g, waveSizes.front());
+      waveSizes.pop_front();
+      if (waveSizes.empty()) {
+        virtualDescents = 0;
+      }
       continue;
     }
     evaluations += static_cast<int>(n);
-    ++g.stats.batches;
     if (!waveSizes.empty()) {
       // This collect ran while at least one earlier wave was still in flight:
       // its descents used virtual values, count them against the budget.
@@ -541,9 +571,13 @@ static Node *searchNextMove(Node *root, float temperature, GlobalData &g) {
     }
     waveSizes.push_back(n);
 
-    while (waveSizes.size() >= depth ||
+    while (waveSizes.size() >= static_cast<size_t>(MAX_IN_FLIGHT_WAVES) ||
            virtualDescents >= MAX_VIRTUAL_DESCENTS) {
-      consumeOldest();
+      consumeWave(root, g, waveSizes.front());
+      waveSizes.pop_front();
+      if (waveSizes.empty()) {
+        virtualDescents = 0;
+      }
     }
   }
 
@@ -551,13 +585,20 @@ static Node *searchNextMove(Node *root, float temperature, GlobalData &g) {
   // deletes tree nodes right after the move completes, so no request may
   // still reference a node.
   while (!waveSizes.empty()) {
-    consumeOldest();
+    consumeWave(root, g, waveSizes.front());
+    waveSizes.pop_front();
   }
 
-  return selectMove(root, temperature);
+  g.lastEvaluations = evaluations;
+  return selectMove(root, temperature, g);
 }
 
 Node *getNextMove(Node *root, float temperature, GlobalData &g) {
+  if (!std::isfinite(g.cPuct) || g.cPuct <= 0 ||
+      !std::isfinite(g.priorTemperature) || g.priorTemperature <= 0 ||
+      (g.rootNoise && !g.gameRng)) {
+    throw std::invalid_argument("invalid search settings");
+  }
   try {
     return searchNextMove(root, temperature, g);
   } catch (...) {
@@ -568,7 +609,6 @@ Node *getNextMove(Node *root, float temperature, GlobalData &g) {
       request->node->pendingEval = false;
     }
     g.requests.clear();
-    g.pendingHashes.clear();
     throw;
   }
 }

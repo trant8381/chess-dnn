@@ -1,4 +1,5 @@
-#include "dnn.h"
+#include "training_objective.h"
+#include "replay_budget.h"
 
 #include <torch/torch.h>
 
@@ -74,10 +75,35 @@ void check_output_shapes_and_value_range(const Eval &result,
           "value output is outside [-1, 1]");
 }
 
+void check_training_contract() {
+  Sample position{};
+  position.policy = {{0, 1.f}, {1, 0.f}};
+  auto targets = makeTrainingTargets({position}, torch::kCPU);
+  auto logits = torch::zeros({1, POLICY_SIZE});
+  logits[0][2] = 1000;
+  logits.requires_grad_(true);
+  auto loss = policyCrossEntropy(logits, targets);
+  require(std::abs(loss.item<double>() - std::log(2.0)) < 1e-6,
+          "only legal logits enter the denominator, including zero-visit moves");
+  loss.backward();
+  require(logits.grad()[0][0].item<float>() == -.5f &&
+              logits.grad()[0][1].item<float>() == .5f &&
+              logits.grad().slice(1, 2).abs().sum().item<float>() == 0,
+          "only legal moves get policy gradients");
+  ReplayBudget budget(4);
+  budget.add(3);
+  require(budget.charge(8) && !budget.charge(8) && budget.drawn() == 8,
+          "draw cap denies an entire unaffordable batch");
+  budget.add(1);
+  require(budget.charge(8) && !budget.charge(1) && budget.added() == 4,
+          "new samples grant credits without resetting lifetime totals");
+}
+
 } // namespace
 
 int main() {
   try {
+    check_training_contract();
     Eval default_eval;
     require(!default_eval.initialized, "default Eval should be uninitialized");
 

@@ -20,7 +20,8 @@ cd "$work"
 # One game means the buffer first reaches its minimum at shutdown.
 echo "== last game makes replay buffer ready =="
 timeout 90 "$train" --total-games 1 --par-games 1 --min-samples 1 \
-  --train-batch 8 --simulations 8 --lr 0.0005
+  --train-batch 8 --simulations 8 --lr 0.0005 --seed 3161 \
+  --replay-draws-per-position 2 --gradient-probe-batches 1
 
 echo "== assertions =="
 test -f training.log || { echo "FAIL: training.log missing"; exit 1; }
@@ -30,6 +31,14 @@ ROWS=$(grep -c '^[0-9]\+,' training.log || true)
 echo "data rows: $ROWS"
 test "$ROWS" -ge 1 || { echo "FAIL: no training step rows"; exit 1; }
 grep -q "^# run end:" training.log || { echo "FAIL: no run-end summary"; exit 1; }
+awk -F, '/^[0-9]+,/ { if ($15 > 2*$14) exit 1; credit = 2*$14-$15 }
+           END { if (credit >= 8) exit 1 }' training.log
+[[ $(wc -l < gradient-probe.csv) -eq 5 ]]
+awk -F, 'FNR == NR { if ($1 == 1) measured = $5; next }
+           $2 == "train" && $3 == "legal" {
+             delta = $13 - measured
+             if (delta*delta > 0.0001) exit 1
+           }' training.log gradient-probe.csv
 test -f checkpoint.pt || { echo "FAIL: checkpoint.pt missing"; exit 1; }
 echo "training.log OK ($(wc -l < training.log) lines)"
 
